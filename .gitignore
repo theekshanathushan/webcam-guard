@@ -29,3 +29,13 @@ node_modules
 .amplify
 amplify_outputs*
 amplifyconfiguration*
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+
+# Local secrets
+.env
+.env.*
+!.env.example
