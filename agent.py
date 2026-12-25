@@ -186,11 +186,35 @@ def active(path=ROOT):
             found |= active(path + "\\" + winreg.EnumKey(key, i))
     return found
 
+
+def usage_starts(path=ROOT):
+    starts = {}
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+        try:
+            timestamp = winreg.QueryValueEx(key, "LastUsedTimeStart")[0]
+            if path != ROOT:
+                app = path.split("\\")[-1].split("#")[-1]
+                starts[path] = (app, timestamp)
+        except FileNotFoundError:
+            pass
+        for index in range(winreg.QueryInfoKey(key)[0]):
+            child_path = path + "\\" + winreg.EnumKey(key, index)
+            starts.update(usage_starts(child_path))
+    return starts
+
+
 print("Watching the camera. Press Ctrl + C to stop.")
 previous = set()
+previous_starts = usage_starts()
 while True:
     current = active()
-    for app in current - previous:
+    current_starts = usage_starts()
+    newly_started = {
+        app
+        for registry_path, (app, timestamp) in current_starts.items()
+        if previous_starts.get(registry_path) != (app, timestamp)
+    }
+    for app in (current - previous) | newly_started:
         print("Camera in use by:", app)
         user.check_token()
         event = {"appName": app, "device": platform.node(),
@@ -210,4 +234,5 @@ while True:
             else:
                 close_untrusted_app(app)
     previous = current
+    previous_starts = current_starts
     time.sleep(3)
