@@ -1,4 +1,6 @@
-import ctypes, json, os, sys, time, getpass, platform, queue, threading, uuid, requests
+import ctypes, json, os, sys, time, getpass, platform, queue, signal, threading, uuid, requests
+import tkinter as tk
+from tkinter import messagebox
 from ctypes import wintypes, POINTER, WINFUNCTYPE, byref, c_void_p, c_long, c_ulong
 from datetime import datetime, timezone
 from pycognito import Cognito
@@ -80,15 +82,20 @@ methods = (QI(query_interface), REF(lambda this: 1), REF(lambda this: 1), REPORT
 vtable = (c_void_p * 4)(*[ctypes.cast(m, c_void_p) for m in methods])
 callback = c_void_p(ctypes.addressof(vtable))
 
-def start_monitor():
-    ctypes.OleDLL("ole32").CoInitializeEx(None, 0)
-    ctypes.OleDLL("mfplat").MFStartup(0x00020070, 0)
-    create = ctypes.OleDLL("mfsensorgroup").MFCreateSensorActivityMonitor
-    create.argtypes = [c_void_p, POINTER(c_void_p)]
-    monitor = c_void_p()
-    create(byref(callback), byref(monitor))
-    call(monitor, 3, [])  # Start
-    return monitor
+def monitor_thread():
+    try:
+        ctypes.OleDLL("ole32").CoInitializeEx(None, 0)
+        ctypes.OleDLL("mfplat").MFStartup(0x00020070, 0)
+        create = ctypes.OleDLL("mfsensorgroup").MFCreateSensorActivityMonitor
+        create.argtypes = [c_void_p, POINTER(c_void_p)]
+        monitor = c_void_p()
+        create(byref(callback), byref(monitor))
+        call(monitor, 3, [])  # Start
+    except Exception as error:
+        print("Could not start the camera monitor:", error)
+        return
+    while True:
+        time.sleep(1)
 
 # ---------- Processes ----------
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -122,20 +129,14 @@ def close_app(pid, path):
     name = os.path.basename(path).casefold()
     windows = os.environ.get("WINDIR", r"C:\Windows").casefold() + "\\"
     if name in PROTECTED or path.casefold().startswith(windows):
-        print("Windows system process; leaving it open.")
-        return
-    if input("Type CLOSE to end PID {} ({}): ".format(pid, path)) != "CLOSE":
-        print("Left the app running.")
-        return
+        return "Windows system process. It was left open."
     handle = kernel32.OpenProcess(0x1001, False, pid)
     if not handle:
-        print("Could not open the process (it may have closed).")
-        return
+        return "Could not open the app. It may have closed already."
     try:
         if image_path(handle) == path and kernel32.TerminateProcess(handle, 1):
-            print("Closed.")
-        else:
-            print("Could not close it.")
+            return "App closed."
+        return "Could not close the app."
     finally:
         kernel32.CloseHandle(handle)
 
@@ -157,38 +158,96 @@ def graphql(query, variables=None):
 CREATE = """mutation($input: CreateCameraEventInput!) {
   createCameraEvent(input: $input) { id appName device usedAt owner createdAt updatedAt }
 }"""
+TRUST = """mutation($input: CreateTrustedAppInput!) {
+  createTrustedApp(input: $input) { id appName owner createdAt updatedAt }
+}"""
 TRUSTED = "query { listTrustedApps { items { appName } } }"
 
 user = Cognito(cfg["auth"]["user_pool_id"], cfg["auth"]["user_pool_client_id"],
                username=input("Email: "))
 user.authenticate(password=getpass.getpass())
-ask_close = input("Ask to close untrusted camera apps? [y/N]: ").strip().lower() == "y"
 
-monitor = start_monitor()
-print("Watching the camera. Press Ctrl + C to stop.")
-try:
+# ---------- Background work ----------
+jobs = queue.Queue()    # network work, done in the background
+alerts = queue.Queue()  # popups waiting to be shown
+open_popups = set()     # apps that already have a popup open
+
+def worker():
     while True:
+        job = jobs.get()
         try:
-            pid = started.get_nowait()
-        except queue.Empty:
-            time.sleep(0.5)
-            continue
+            job()
+        except Exception as error:
+            print("AWS error:", error)
+
+def record(app, pid, path, when):
+    trusted = set()
+    try:
+        graphql(CREATE, {"input": {"appName": app, "device": platform.node(),
+                                   "usedAt": when}})
+        print("Saved to dashboard.")
+        items = graphql(TRUSTED)["listTrustedApps"]["items"]
+        trusted = {i["appName"].strip().lower() for i in items if i and i.get("appName")}
+    finally:
+        if app.lower() in trusted:
+            print("Trusted app:", app)
+        else:
+            alerts.put((app, pid, path))
+
+def trust(app):
+    graphql(TRUST, {"input": {"appName": app}})
+    print("Trusted:", app)
+
+# ---------- Popups ----------
+def show_popup(app, pid, path):
+    if app in open_popups:
+        return
+    open_popups.add(app)
+    win = tk.Toplevel(root)
+    win.title("Webcam Guard")
+    win.attributes("-topmost", True)
+    win.resizable(False, False)
+    tk.Label(win, text="{} is using your camera".format(app),
+             font=("Segoe UI", 12, "bold"), padx=24, pady=16).pack()
+    row = tk.Frame(win, padx=16, pady=12)
+    row.pack()
+
+    def done():
+        open_popups.discard(app)
+        win.destroy()
+
+    def on_trust():
+        jobs.put(lambda: trust(app))
+        done()
+
+    def on_close():
+        done()
+        messagebox.showinfo("Webcam Guard", close_app(pid, path))
+
+    tk.Button(row, text="Trust", width=10, command=on_trust).pack(side="left", padx=4)
+    tk.Button(row, text="Close app", width=10, command=on_close,
+              state="normal" if path else "disabled").pack(side="left", padx=4)
+    tk.Button(row, text="Ignore", width=10, command=done).pack(side="left", padx=4)
+    win.protocol("WM_DELETE_WINDOW", done)
+
+def poll():
+    while not started.empty():
+        pid = started.get()
         path = path_of(pid)
         app = os.path.basename(path) if path else "PID {}".format(pid)
         print("Camera in use by:", app)
-        try:
-            graphql(CREATE, {"input": {"appName": app, "device": platform.node(),
-                    "usedAt": datetime.now(timezone.utc).isoformat()}})
-            print("Saved to dashboard.")
-            if ask_close and path:
-                items = graphql(TRUSTED)["listTrustedApps"]["items"]
-                trusted = {i["appName"].strip().lower() for i in items if i and i.get("appName")}
-                if app.lower() in trusted:
-                    print("Trusted app; leaving it open.")
-                else:
-                    close_app(pid, path)
-        except Exception as error:
-            print("AWS error:", error)
-except KeyboardInterrupt:
-    call(monitor, 4, [])  # Stop
-    print("Stopped.")
+        when = datetime.now(timezone.utc).isoformat()
+        jobs.put(lambda a=app, p=pid, x=path, w=when: record(a, p, x, w))
+    while not alerts.empty():
+        show_popup(*alerts.get())
+    root.after(300, poll)
+
+root = tk.Tk()
+root.withdraw()
+signal.signal(signal.SIGINT, lambda *args: root.quit())
+threading.Thread(target=monitor_thread, daemon=True).start()
+threading.Thread(target=worker, daemon=True).start()
+print("Watching the camera. Press Ctrl + C to stop.")
+poll()
+root.mainloop()
+print("Stopped.")
