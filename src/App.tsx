@@ -5,6 +5,9 @@ import type { Schema } from '../amplify/data/resource';
 import './App.css';
 
 const client = generateClient<Schema>();
+const CREATE_TRUSTED_APP = `mutation CreateTrustedApp($input: CreateTrustedAppInput!) {
+  createTrustedApp(input: $input) { id appName }
+}`;
 
 function timestampValue(value: string | null | undefined) {
   if (!value) return 0;
@@ -64,8 +67,13 @@ export default function App() {
         const error = results.flatMap((result) => result.errors ?? [])[0];
         if (error) throw new Error(error.message);
       } else {
-        const result = await client.models.TrustedApp.create({ appName: name });
-        if (result.errors?.length) throw new Error(result.errors[0].message);
+        const result = await client.graphql({
+          query: CREATE_TRUSTED_APP,
+          variables: { input: { appName: name } },
+        });
+        if ('errors' in result && result.errors?.length) {
+          throw new Error(result.errors[0].message);
+        }
       }
     } catch (error) {
       setTrustError(error instanceof Error ? error.message : 'Could not update trusted apps.');
