@@ -248,42 +248,105 @@ def worker():
             print("AWS error:", error)
 
 # ---------- Popups ----------
+CARD, PANEL, TEXT, MUTED = "#111713", "#1d2620", "#f2f7f3", "#93a398"
+LIME, RED = "#b5f36a", "#ff6b6b"
+
+def pill(parent, text, command, bg, fg, hover):
+    button = tk.Label(parent, text=text, bg=bg, fg=fg, cursor="hand2",
+                      font=("Segoe UI Semibold", 10), pady=9)
+    button.bind("<Enter>", lambda e: button.config(bg=hover))
+    button.bind("<Leave>", lambda e: button.config(bg=bg))
+    button.bind("<Button-1>", lambda e: command())
+    return button
+
 def show_popup(app, pid, path):
     if app in open_popups:
         return
     open_popups.add(app)
     win = tk.Toplevel(root)
-    win.title("Webcam Guard")
+    win.overrideredirect(True)          # no old Windows title bar
     win.attributes("-topmost", True)
-    win.resizable(False, False)
-    tk.Label(win, text="{} is using your camera".format(app),
-             font=("Segoe UI", 12, "bold"), padx=24, pady=16).pack()
-    row = tk.Frame(win, padx=16, pady=12)
-    row.pack()
+    win.attributes("-alpha", 0.0)
+    win.configure(bg=RED)               # thin coloured border
+    card = tk.Frame(win, bg=CARD, padx=20, pady=16)
+    card.pack(fill="both", expand=True, padx=(5, 1), pady=1)
 
     def done():
         open_popups.discard(app)
         win.destroy()
 
+    top = tk.Frame(card, bg=CARD)
+    top.pack(fill="x")
+    tk.Label(top, text="\u25cf  WEBCAM GUARD", bg=CARD, fg=LIME,
+             font=("Segoe UI Semibold", 9)).pack(side="left")
+    close_x = tk.Label(top, text="\u2715", bg=CARD, fg=MUTED, cursor="hand2",
+                       font=("Segoe UI", 11))
+    close_x.pack(side="right")
+    close_x.bind("<Button-1>", lambda e: done())
+
+    body = tk.Frame(card, bg=CARD)
+    body.pack(fill="x", pady=(14, 16))
+    icon = tk.Canvas(body, width=58, height=58, bg=CARD, highlightthickness=0)
+    icon.pack(side="left", padx=(0, 14))
+    ring = icon.create_oval(3, 3, 55, 55, outline=RED, width=2)
+    icon.create_oval(13, 13, 45, 45, fill=PANEL, outline=MUTED, width=2)
+    icon.create_oval(22, 22, 36, 36, fill=RED, outline="")
+    icon.create_oval(25, 25, 29, 29, fill=TEXT, outline="")
+    words = tk.Frame(body, bg=CARD)
+    words.pack(side="left", fill="x")
+    tk.Label(words, text="Camera is being used", bg=CARD, fg=TEXT,
+             font=("Segoe UI Semibold", 15)).pack(anchor="w")
+    detail = tk.Label(words, text=app, bg=CARD, fg=MUTED, font=("Segoe UI", 10),
+                      wraplength=280, justify="left")
+    detail.pack(anchor="w")
+
+    buttons = tk.Frame(card, bg=CARD)
+    buttons.pack(fill="x")
+    buttons.columnconfigure((0, 1), weight=1, uniform="b")
+
     def stop():
-        done()
         message = close_app(pid, path) if path else "Could not identify the app."
         if message == "App closed.":
             jobs.put(lambda: record(app, "Stopped"))
-        messagebox.showinfo("Webcam Guard", message)
+        buttons.destroy()
+        detail.config(text=message, fg=LIME if message == "App closed." else RED)
+        win.after(2500, done)
 
-    def always_allow():
+    def rule(model, other):
+        jobs.put(lambda: save_rule(model, other, app))
         done()
-        jobs.put(lambda: save_rule("Trusted", "Blocked", app))
 
-    def always_block():
-        done()
-        jobs.put(lambda: save_rule("Blocked", "Trusted", app))  # enforced within seconds
+    choices = (
+        ("Continue", done, PANEL, TEXT, "#2b382f"),
+        ("Stop now", stop, RED, CARD, "#ff8f8f"),
+        ("Always allow", lambda: rule("Trusted", "Blocked"), PANEL, LIME, "#2b382f"),
+        ("Always block", lambda: rule("Blocked", "Trusted"), PANEL, RED, "#2b382f"),
+    )
+    for i, (text, command, bg, fg, hover) in enumerate(choices):
+        pill(buttons, text, command, bg, fg, hover).grid(
+            row=i // 2, column=i % 2, sticky="ew", padx=4, pady=4)
 
-    for text, command in (("Continue", done), ("Stop", stop),
-                          ("Always allow", always_allow), ("Always block", always_block)):
-        tk.Button(row, text=text, width=12, command=command).pack(side="left", padx=4)
-    win.protocol("WM_DELETE_WINDOW", done)
+    win.update_idletasks()
+    width, height = max(420, win.winfo_reqwidth()), win.winfo_reqheight()
+    x = win.winfo_screenwidth() - width - 20
+    y = win.winfo_screenheight() - height - 60
+
+    def slide(step=0):                  # slide up and fade in
+        if not win.winfo_exists():
+            return
+        win.geometry("{}x{}+{}+{}".format(width, height, x, y + (12 - step) * 5))
+        win.attributes("-alpha", step / 12)
+        if step < 12:
+            win.after(16, slide, step + 1)
+
+    def pulse(on=True):                 # blinking ring around the camera
+        if not win.winfo_exists():
+            return
+        icon.itemconfig(ring, outline=RED if on else CARD)
+        win.after(600, pulse, not on)
+
+    slide()
+    pulse()
 
 def poll():
     while not started.empty():
