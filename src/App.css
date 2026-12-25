@@ -204,6 +204,68 @@
   white-space: nowrap;
 }
 
+.events-table th:last-child {
+  width: 120px;
+}
+
+.events-table tbody tr.event-untrusted > td {
+  background: rgba(235, 91, 83, 0.075);
+}
+
+.events-table tbody tr.event-untrusted:hover > td {
+  background: rgba(235, 91, 83, 0.12);
+}
+
+.event-untrusted > td:first-child {
+  box-shadow: inset 3px 0 0 #f0766d;
+}
+
+.event-untrusted .cell-primary {
+  color: #ffaaa2;
+}
+
+.event-untrusted .app-indicator {
+  background: #f0766d;
+}
+
+.trust-cell {
+  text-align: right;
+}
+
+.trust-button {
+  min-height: 30px;
+  padding: 0 10px;
+  border: 1px solid rgba(240, 118, 109, 0.45);
+  border-radius: 5px;
+  color: #ffaaa2;
+  background: rgba(240, 118, 109, 0.08);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.trust-button.is-trusted {
+  border-color: var(--accent-dim);
+  color: var(--accent);
+  background: var(--accent-wash);
+}
+
+.trust-button:disabled {
+  cursor: wait;
+  opacity: 0.65;
+}
+
+.trust-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.trust-error {
+  margin: 0 0 12px;
+  color: #ffaaa2;
+  font-size: 12px;
+}
+
 .empty-state {
   height: 220px !important;
   text-align: center;
@@ -328,6 +390,28 @@
 
   .time-cell {
     white-space: normal;
+  }
+
+  .events-table tbody tr.event-untrusted > td {
+    background: transparent;
+  }
+
+  .events-table tbody tr.event-untrusted {
+    border-color: rgba(240, 118, 109, 0.38);
+    background: rgba(235, 91, 83, 0.075);
+    box-shadow: inset 3px 0 0 #f0766d;
+  }
+
+  .events-table tbody tr.event-untrusted:hover {
+    background: rgba(235, 91, 83, 0.12);
+  }
+
+  .events-table tbody tr.event-untrusted > td:first-child {
+    box-shadow: none;
+  }
+
+  .trust-cell {
+    text-align: left;
   }
 
   .events-table tbody tr:has(.empty-state) {

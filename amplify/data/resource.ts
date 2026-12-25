@@ -4,6 +4,9 @@ const schema = a.schema({
   CameraEvent: a
     .model({ appName: a.string(), device: a.string(), usedAt: a.datetime() })
     .authorization((allow) => [allow.owner()]),
+  TrustedApp: a
+    .model({ appName: a.string().required() })
+    .authorization((allow) => [allow.owner()]),
 });
 
 export type Schema = ClientSchema<typeof schema>;
