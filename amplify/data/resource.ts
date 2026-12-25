@@ -2,9 +2,12 @@ import { type ClientSchema, a, defineData } from '@aws-amplify/backend';
 
 const schema = a.schema({
   CameraEvent: a
-    .model({ appName: a.string(), device: a.string(), usedAt: a.datetime() })
+    .model({ appName: a.string(), device: a.string(), usedAt: a.datetime(), action: a.string() })
     .authorization((allow) => [allow.owner()]),
   TrustedApp: a
+    .model({ appName: a.string().required() })
+    .authorization((allow) => [allow.owner()]),
+  BlockedApp: a
     .model({ appName: a.string().required() })
     .authorization((allow) => [allow.owner()]),
 });

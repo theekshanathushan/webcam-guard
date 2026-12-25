@@ -156,47 +156,96 @@ def graphql(query, variables=None):
     return payload["data"]
 
 CREATE = """mutation($input: CreateCameraEventInput!) {
-  createCameraEvent(input: $input) { id appName device usedAt owner createdAt updatedAt }
+  createCameraEvent(input: $input) { id appName device usedAt action owner createdAt updatedAt }
 }"""
-TRUST = """mutation($input: CreateTrustedAppInput!) {
-  createTrustedApp(input: $input) { id appName owner createdAt updatedAt }
-}"""
-TRUSTED = "query { listTrustedApps { items { appName } } }"
 
 user = Cognito(cfg["auth"]["user_pool_id"], cfg["auth"]["user_pool_client_id"],
                username=input("Email: "))
 user.authenticate(password=getpass.getpass())
 
-# ---------- Background work ----------
-jobs = queue.Queue()    # network work, done in the background
+# ---------- Permissions ----------
+jobs = queue.Queue()    # network work, done in one background thread
 alerts = queue.Queue()  # popups waiting to be shown
-open_popups = set()     # apps that already have a popup open
+open_popups = set()
+rules = {"Trusted": set(), "Blocked": set()}
+handled = set()         # blocked process IDs already dealt with
+
+def list_names(model):
+    data = graphql("query { list%sApps(limit: 1000) { items { appName } } }" % model)
+    items = data["list%sApps" % model]["items"]
+    return {i["appName"].strip().lower() for i in items if i and i.get("appName")}
+
+def refresh_rules():
+    for model in rules:
+        rules[model] = list_names(model)
+
+def save_rule(model, other, app):
+    query = "query { list%sApps(limit: 1000) { items { id appName } } }" % other
+    for item in graphql(query)["list%sApps" % other]["items"]:
+        if item and item["appName"].strip().lower() == app.lower():
+            graphql("mutation($input: Delete%sAppInput!) { delete%sApp(input: $input) "
+                    "{ id appName owner createdAt updatedAt } }" % (other, other),
+                    {"input": {"id": item["id"]}})
+    if app.lower() not in list_names(model):
+        graphql("mutation($input: Create%sAppInput!) { create%sApp(input: $input) "
+                "{ id appName owner createdAt updatedAt } }" % (model, model),
+                {"input": {"appName": app}})
+    refresh_rules()
+    print(model + ":", app)
+
+def record(app, action):
+    print(action + ":", app)
+    graphql(CREATE, {"input": {"appName": app, "device": platform.node(), "action": action,
+                               "usedAt": datetime.now(timezone.utc).isoformat()}})
+
+def block(app, pid, path):
+    handled.add(pid)
+    closed = path is not None and close_app(pid, path) == "App closed."
+    record(app, "Blocked" if closed else "Block failed")
+
+def app_name(pid, path):
+    return os.path.basename(path) if path else "PID {}".format(pid)
+
+def new_use(pid):
+    handled.discard(pid)
+    path = path_of(pid)
+    app = app_name(pid, path)
+    try:
+        refresh_rules()
+    except Exception as error:
+        print("Using last known permissions:", error)
+    if app.lower() in rules["Blocked"]:
+        block(app, pid, path)
+    elif app.lower() in rules["Trusted"]:
+        record(app, "Allowed")
+    else:
+        alerts.put((app, pid, path))
+        record(app, "Asked")
+
+def enforce():
+    """Stop blocked apps that are using the camera right now."""
+    refresh_rules()
+    with lock:
+        active = set().union(*streaming.values()) if streaming else set()
+    handled.intersection_update(active)
+    for pid in active - handled:
+        path = path_of(pid)
+        if path and app_name(pid, path).lower() in rules["Blocked"]:
+            block(app_name(pid, path), pid, path)
 
 def worker():
+    next_check = 0
     while True:
-        job = jobs.get()
         try:
-            job()
+            try:
+                jobs.get(timeout=1)()
+            except queue.Empty:
+                pass
+            if time.time() >= next_check:
+                next_check = time.time() + 3
+                enforce()
         except Exception as error:
             print("AWS error:", error)
-
-def record(app, pid, path, when):
-    trusted = set()
-    try:
-        graphql(CREATE, {"input": {"appName": app, "device": platform.node(),
-                                   "usedAt": when}})
-        print("Saved to dashboard.")
-        items = graphql(TRUSTED)["listTrustedApps"]["items"]
-        trusted = {i["appName"].strip().lower() for i in items if i and i.get("appName")}
-    finally:
-        if app.lower() in trusted:
-            print("Trusted app:", app)
-        else:
-            alerts.put((app, pid, path))
-
-def trust(app):
-    graphql(TRUST, {"input": {"appName": app}})
-    print("Trusted:", app)
 
 # ---------- Popups ----------
 def show_popup(app, pid, path):
@@ -216,28 +265,30 @@ def show_popup(app, pid, path):
         open_popups.discard(app)
         win.destroy()
 
-    def on_trust():
-        jobs.put(lambda: trust(app))
+    def stop():
         done()
+        message = close_app(pid, path) if path else "Could not identify the app."
+        if message == "App closed.":
+            jobs.put(lambda: record(app, "Stopped"))
+        messagebox.showinfo("Webcam Guard", message)
 
-    def on_close():
+    def always_allow():
         done()
-        messagebox.showinfo("Webcam Guard", close_app(pid, path))
+        jobs.put(lambda: save_rule("Trusted", "Blocked", app))
 
-    tk.Button(row, text="Trust", width=10, command=on_trust).pack(side="left", padx=4)
-    tk.Button(row, text="Close app", width=10, command=on_close,
-              state="normal" if path else "disabled").pack(side="left", padx=4)
-    tk.Button(row, text="Ignore", width=10, command=done).pack(side="left", padx=4)
+    def always_block():
+        done()
+        jobs.put(lambda: save_rule("Blocked", "Trusted", app))  # enforced within seconds
+
+    for text, command in (("Continue", done), ("Stop", stop),
+                          ("Always allow", always_allow), ("Always block", always_block)):
+        tk.Button(row, text=text, width=12, command=command).pack(side="left", padx=4)
     win.protocol("WM_DELETE_WINDOW", done)
 
 def poll():
     while not started.empty():
         pid = started.get()
-        path = path_of(pid)
-        app = os.path.basename(path) if path else "PID {}".format(pid)
-        print("Camera in use by:", app)
-        when = datetime.now(timezone.utc).isoformat()
-        jobs.put(lambda a=app, p=pid, x=path, w=when: record(a, p, x, w))
+        jobs.put(lambda p=pid: new_use(p))
     while not alerts.empty():
         show_popup(*alerts.get())
     root.after(300, poll)
