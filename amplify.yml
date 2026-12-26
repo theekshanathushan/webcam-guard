@@ -9,6 +9,7 @@ frontend:
   phases:
     build:
       commands:
+        - npm install --cache .npm --prefer-offline
         - npm run build
   artifacts:
     baseDirectory: dist
