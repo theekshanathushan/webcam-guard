@@ -4,6 +4,9 @@ from tkinter import messagebox
 from ctypes import wintypes, POINTER, WINFUNCTYPE, byref, c_void_p, c_long, c_ulong
 from datetime import datetime, timezone
 from pycognito import Cognito
+from botocore import UNSIGNED
+from botocore.config import Config
+import winreg
 
 DEBUG = "--debug" in sys.argv
 
@@ -141,7 +144,8 @@ def close_app(pid, path):
         kernel32.CloseHandle(handle)
 
 # ---------- AWS ----------
-with open("amplify_outputs.json") as f:
+base = getattr(sys, "_MEIPASS", os.getcwd())   # inside the .exe, or current folder
+with open(os.path.join(base, "amplify_outputs.json")) as f:
     cfg = json.load(f)
 
 def graphql(query, variables=None):
@@ -159,9 +163,101 @@ CREATE = """mutation($input: CreateCameraEventInput!) {
   createCameraEvent(input: $input) { id appName device usedAt action owner createdAt updatedAt }
 }"""
 
-user = Cognito(cfg["auth"]["user_pool_id"], cfg["auth"]["user_pool_client_id"],
-               username=input("Email: "))
-user.authenticate(password=getpass.getpass())
+# ---------- Sign in (remembered, encrypted for this Windows user) ----------
+SESSION = os.path.join(os.environ["APPDATA"], "WebcamGuard", "session.bin")
+
+class Blob(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("data", POINTER(ctypes.c_char))]
+
+def dpapi(function, raw):
+    """Encrypt or decrypt with Windows Data Protection."""
+    buffer = ctypes.create_string_buffer(raw, len(raw))
+    source = Blob(len(raw), ctypes.cast(buffer, POINTER(ctypes.c_char)))
+    result = Blob()
+    if not getattr(ctypes.windll.crypt32, function)(
+            byref(source), None, None, None, None, 0, byref(result)):
+        raise OSError("Windows could not protect the sign-in")
+    value = ctypes.string_at(result.data, result.size)
+    ctypes.windll.kernel32.LocalFree(result.data)
+    return value
+
+def new_user(**extra):
+    return Cognito(cfg["auth"]["user_pool_id"], cfg["auth"]["user_pool_client_id"],
+                   botocore_config=Config(signature_version=UNSIGNED), **extra)
+
+def saved_user():
+    try:
+        with open(SESSION, "rb") as f:
+            data = json.loads(dpapi("CryptUnprotectData", f.read()))
+        user = new_user(username=data["email"], refresh_token=data["token"])
+        user.renew_access_token()
+        return user
+    except Exception:
+        return None
+
+def remember(user):
+    os.makedirs(os.path.dirname(SESSION), exist_ok=True)
+    data = json.dumps({"email": user.username, "token": user.refresh_token})
+    with open(SESSION, "wb") as f:
+        f.write(dpapi("CryptProtectData", data.encode()))
+
+def ask_login():
+    win = tk.Tk()
+    win.title("Webcam Guard - Sign in")
+    win.configure(bg="#111713", padx=28, pady=22)
+    result = {}
+
+    def label(text, color="#f2f7f3", size=10):
+        widget = tk.Label(win, text=text, bg="#111713", fg=color, font=("Segoe UI", size))
+        widget.pack(anchor="w", pady=(6, 2))
+        return widget
+
+    label("Webcam Guard", "#b5f36a", 16)
+    label("Email")
+    email = tk.Entry(win, width=34, font=("Segoe UI", 11))
+    email.pack(ipady=4)
+    label("Password")
+    password = tk.Entry(win, width=34, show="*", font=("Segoe UI", 11))
+    password.pack(ipady=4)
+    message = label("", "#ff6b6b")
+
+    def submit(event=None):
+        try:
+            user = new_user(username=email.get().strip())
+            user.authenticate(password=password.get())
+            remember(user)
+            result["user"] = user
+            win.destroy()
+        except Exception as error:
+            message.config(text="Sign in failed: {}".format(type(error).__name__))
+
+    tk.Button(win, text="Sign in", command=submit, bg="#b5f36a", fg="#10160f",
+              font=("Segoe UI Semibold", 11), relief="flat", pady=6).pack(fill="x", pady=(8, 0))
+    win.bind("<Return>", submit)
+    email.focus_force()
+    win.mainloop()
+    return result.get("user")
+
+def start_with_windows():
+    if not getattr(sys, "frozen", False):
+        return   # only for the .exe
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                        r"Software\Microsoft\Windows\CurrentVersion\Run",
+                        0, winreg.KEY_SET_VALUE) as key:
+        winreg.SetValueEx(key, "WebcamGuard", 0, winreg.REG_SZ, '"{}"'.format(sys.executable))
+
+# allow only one copy to run
+mutex = kernel32.CreateMutexW(None, False, "WebcamGuardAgent")
+if ctypes.get_last_error() == 183:   # already running
+    sys.exit()
+
+user = saved_user()
+remembered = user is not None
+if not user:
+    user = ask_login()
+if not user:
+    sys.exit()
+start_with_windows()
 
 # ---------- Permissions ----------
 jobs = queue.Queue()    # network work, done in one background thread
@@ -356,12 +452,25 @@ def poll():
         show_popup(*alerts.get())
     root.after(300, poll)
 
+def sign_out():
+    if os.path.exists(SESSION):
+        os.remove(SESSION)
+    root.quit()
+
 root = tk.Tk()
-root.withdraw()
+root.title("Webcam Guard")
+root.configure(bg="#111713", padx=30, pady=22)
+tk.Label(root, text="\u25cf  Protection is on", bg="#111713", fg="#b5f36a",
+         font=("Segoe UI Semibold", 14)).pack()
+tk.Label(root, text=user.username, bg="#111713", fg="#93a398",
+         font=("Segoe UI", 10)).pack(pady=(4, 14))
+for text, command in (("Hide", root.iconify), ("Sign out", sign_out), ("Exit", root.quit)):
+    tk.Button(root, text=text, width=9, command=command).pack(side="left", padx=4)
+root.protocol("WM_DELETE_WINDOW", root.iconify)
+if remembered:
+    root.iconify()
 signal.signal(signal.SIGINT, lambda *args: root.quit())
 threading.Thread(target=monitor_thread, daemon=True).start()
 threading.Thread(target=worker, daemon=True).start()
-print("Watching the camera. Press Ctrl + C to stop.")
 poll()
 root.mainloop()
-print("Stopped.")
