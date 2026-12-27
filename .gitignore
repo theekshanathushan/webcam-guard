@@ -41,3 +41,8 @@ __pycache__/
 !.env.example
 
 prod/
+
+build/
+dist/
+prod/
+__pycache__/
