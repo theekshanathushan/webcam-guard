@@ -7,6 +7,7 @@ from pycognito import Cognito
 from botocore import UNSIGNED
 from botocore.config import Config
 import winreg
+import identity
 
 DEBUG = "--debug" in sys.argv
 
@@ -159,9 +160,13 @@ def graphql(query, variables=None):
         raise RuntimeError(payload["errors"][0].get("message"))
     return payload["data"]
 
+# Every field is selected so the dashboard's live updates receive all of them.
+RULE_FIELDS = "id appName packageFamily signer publisher sha256 path owner createdAt updatedAt"
+EVENT_FIELDS = ("id appName device usedAt action packageFamily signer publisher sha256 path "
+                "verification owner createdAt updatedAt")
 CREATE = """mutation($input: CreateCameraEventInput!) {
-  createCameraEvent(input: $input) { id appName device usedAt action owner createdAt updatedAt }
-}"""
+  createCameraEvent(input: $input) { %s }
+}""" % EVENT_FIELDS
 
 # ---------- Sign in (remembered, encrypted for this Windows user) ----------
 SESSION = os.path.join(os.environ["APPDATA"], "WebcamGuard", "session.bin")
@@ -263,59 +268,138 @@ start_with_windows()
 jobs = queue.Queue()    # network work, done in one background thread
 alerts = queue.Queue()  # popups waiting to be shown
 open_popups = set()
-rules = {"Trusted": set(), "Blocked": set()}
+rules = {"Trusted": [], "Blocked": []}   # rule records from AWS
 handled = set()         # blocked process IDs already dealt with
 
-def list_names(model):
-    data = graphql("query { list%sApps(limit: 1000) { items { appName } } }" % model)
-    items = data["list%sApps" % model]["items"]
-    return {i["appName"].strip().lower() for i in items if i and i.get("appName")}
+# An app here is: {"name", "pid", "path", "info": identity.identify(), "basis": identity.trust_basis()}
+def describe(pid):
+    info = identity.identify(pid)
+    for problem in info["errors"]:
+        print("Identity of PID {}: {}".format(pid, problem))
+    return {"name": info["name"] or "PID {}".format(pid), "pid": pid, "path": info["path"],
+            "info": info, "basis": identity.trust_basis(info)}
+
+def clean(value):
+    return (value or "").strip()
+
+def same_name(rule, app):
+    return clean(rule.get("appName")).lower() == app["name"].lower()
+
+def rule_kind(rule):
+    """package, publisher or hash, or None for an old name-only rule."""
+    if clean(rule.get("packageFamily")):
+        return "package"
+    if clean(rule.get("signer")):
+        return "publisher"
+    if clean(rule.get("sha256")):
+        return "hash"
+    return None
+
+def allows(rule, app):
+    """Allow rules match only a verified identity. Name-only rules never match."""
+    basis = app["basis"]
+    if basis is None or rule_kind(rule) != basis[0]:
+        return False
+    kind, value = basis
+    if kind == "package":
+        return clean(rule["packageFamily"]).lower() == value
+    if kind == "publisher":
+        return clean(rule["signer"]) == value and same_name(rule, app)
+    return clean(rule["sha256"]).lower() == value
+
+def blocks(rule, app):
+    """Block rules match by identity, or by name for old name-only rules.
+    Blocking too much is the safe direction, so unverified signer names also count here."""
+    info, kind = app["info"], rule_kind(rule)
+    if kind is None:
+        return same_name(rule, app)
+    if kind == "package":
+        return clean(info["package_family_name"]).lower() == clean(rule["packageFamily"]).lower()
+    if kind == "publisher":
+        signers = {clean(info["signer_subject"]), clean(info["unverified_signer_subject"])} - {""}
+        return clean(rule["signer"]) in signers and same_name(rule, app)
+    return clean(info["sha256"]).lower() == clean(rule["sha256"]).lower()
+
+def same_rule(a, b):
+    kind = rule_kind(a)
+    if kind != rule_kind(b):
+        return False
+    if kind == "package":
+        return clean(a["packageFamily"]).lower() == clean(b["packageFamily"]).lower()
+    if kind == "hash":
+        return clean(a["sha256"]).lower() == clean(b["sha256"]).lower()
+    same = clean(a["appName"]).lower() == clean(b["appName"]).lower()
+    return same and (kind is None or clean(a["signer"]) == clean(b["signer"]))
+
+def rule_input(model, app):
+    """The record to save for an Always allow / Always block choice."""
+    info, basis = app["info"], app["basis"]
+    data = {"appName": app["name"], "path": app["path"],
+            "publisher": info["publisher"] if info["verified"] else None}
+    if basis:
+        field = {"package": "packageFamily", "publisher": "signer", "hash": "sha256"}[basis[0]]
+        data[field] = info["package_family_name"] if basis[0] == "package" else basis[1]
+    elif model == "Trusted":
+        raise ValueError("{} could not be verified, so it cannot be always allowed".format(app["name"]))
+    elif info["sha256"]:
+        data["sha256"] = info["sha256"]   # block this exact file
+    return {k: v for k, v in data.items() if v}
 
 def refresh_rules():
     for model in rules:
-        rules[model] = list_names(model)
+        data = graphql("query { list%sApps(limit: 1000) { items { %s } } }" % (model, RULE_FIELDS))
+        rules[model] = [i for i in data["list%sApps" % model]["items"] if i and i.get("appName")]
 
-def save_rule(model, other, app):
-    query = "query { list%sApps(limit: 1000) { items { id appName } } }" % other
-    for item in graphql(query)["list%sApps" % other]["items"]:
-        if item and item["appName"].strip().lower() == app.lower():
-            graphql("mutation($input: Delete%sAppInput!) { delete%sApp(input: $input) "
-                    "{ id appName owner createdAt updatedAt } }" % (other, other),
-                    {"input": {"id": item["id"]}})
-    if app.lower() not in list_names(model):
-        graphql("mutation($input: Create%sAppInput!) { create%sApp(input: $input) "
-                "{ id appName owner createdAt updatedAt } }" % (model, model),
-                {"input": {"appName": app}})
+def delete_rule(model, rule):
+    graphql("mutation($input: Delete%sAppInput!) { delete%sApp(input: $input) { %s } }"
+            % (model, model, RULE_FIELDS), {"input": {"id": rule["id"]}})
+
+def save_rule(model, app):
+    new = rule_input(model, app)
     refresh_rules()
-    print(model + ":", app)
+    if model == "Trusted":
+        # a block that matches this app would win, and old name-only allows are replaced
+        stale = [("Blocked", r) for r in rules["Blocked"] if blocks(r, app)]
+        stale += [("Trusted", r) for r in rules["Trusted"] if rule_kind(r) is None and same_name(r, app)]
+    else:
+        stale = [("Trusted", r) for r in rules["Trusted"] if allows(r, app)]
+    for other, rule in stale:
+        delete_rule(other, rule)
+    if not any(same_rule(r, new) for r in rules[model]):
+        graphql("mutation($input: Create%sAppInput!) { create%sApp(input: $input) { %s } }"
+                % (model, model, RULE_FIELDS), {"input": new})
+    refresh_rules()
+    print(model + ":", app["name"], app["basis"] or "(name/file only)")
 
 def record(app, action):
-    print(action + ":", app)
-    graphql(CREATE, {"input": {"appName": app, "device": platform.node(), "action": action,
-                               "usedAt": datetime.now(timezone.utc).isoformat()}})
+    info = app["info"]
+    print(action + ":", app["name"], app["basis"] or "(not verified: %s)" % info["status"])
+    data = {"appName": app["name"], "device": platform.node(), "action": action,
+            "usedAt": datetime.now(timezone.utc).isoformat(),
+            "packageFamily": info["package_family_name"],
+            "signer": info["signer_subject"] if info["verified"] else None,
+            "publisher": info["publisher"] if info["verified"] else None,
+            "sha256": info["sha256"], "path": app["path"], "verification": info["status"]}
+    graphql(CREATE, {"input": {k: v for k, v in data.items() if v}})
 
-def block(app, pid, path):
-    handled.add(pid)
-    closed = path is not None and close_app(pid, path) == "App closed."
+def block(app):
+    handled.add(app["pid"])
+    closed = app["path"] is not None and close_app(app["pid"], app["path"]) == "App closed."
     record(app, "Blocked" if closed else "Block failed")
-
-def app_name(pid, path):
-    return os.path.basename(path) if path else "PID {}".format(pid)
 
 def new_use(pid):
     handled.discard(pid)
-    path = path_of(pid)
-    app = app_name(pid, path)
+    app = describe(pid)
     try:
         refresh_rules()
     except Exception as error:
         print("Using last known permissions:", error)
-    if app.lower() in rules["Blocked"]:
-        block(app, pid, path)
-    elif app.lower() in rules["Trusted"]:
+    if any(blocks(r, app) for r in rules["Blocked"]):
+        block(app)
+    elif any(allows(r, app) for r in rules["Trusted"]):
         record(app, "Allowed")
     else:
-        alerts.put((app, pid, path))
+        alerts.put(app)
         record(app, "Asked")
 
 def enforce():
@@ -325,9 +409,9 @@ def enforce():
         active = set().union(*streaming.values()) if streaming else set()
     handled.intersection_update(active)
     for pid in active - handled:
-        path = path_of(pid)
-        if path and app_name(pid, path).lower() in rules["Blocked"]:
-            block(app_name(pid, path), pid, path)
+        app = describe(pid)   # cached, so cheap for apps already checked
+        if app["path"] and any(blocks(r, app) for r in rules["Blocked"]):
+            block(app)
 
 def worker():
     next_check = 0
@@ -355,10 +439,26 @@ def pill(parent, text, command, bg, fg, hover):
     button.bind("<Button-1>", lambda e: command())
     return button
 
-def show_popup(app, pid, path):
-    if app in open_popups:
+def popup_key(app):
+    return app["basis"] or ("unverified", app["name"].lower(), app["info"]["sha256"])
+
+def who(app):
+    """One line saying how sure we are about the app."""
+    info, basis = app["info"], app["basis"]
+    if basis and basis[0] == "package":
+        return "Store app: " + info["package_family_name"]
+    if basis and basis[0] == "publisher":
+        return "Verified publisher: " + (info["publisher"] or info["signer_subject"])
+    if basis:
+        return "Unsigned app (no verified publisher)"
+    return "Could not verify this app ({})".format(info["status"])
+
+def show_popup(app):
+    key = popup_key(app)
+    if key in open_popups:
         return
-    open_popups.add(app)
+    open_popups.add(key)
+    name, pid, path = app["name"], app["pid"], app["path"]
     win = tk.Toplevel(root)
     win.overrideredirect(True)          # no old Windows title bar
     win.attributes("-topmost", True)
@@ -368,7 +468,7 @@ def show_popup(app, pid, path):
     card.pack(fill="both", expand=True, padx=(5, 1), pady=1)
 
     def done():
-        open_popups.discard(app)
+        open_popups.discard(key)
         win.destroy()
 
     top = tk.Frame(card, bg=CARD)
@@ -392,9 +492,11 @@ def show_popup(app, pid, path):
     words.pack(side="left", fill="x")
     tk.Label(words, text="Camera is being used", bg=CARD, fg=TEXT,
              font=("Segoe UI Semibold", 15)).pack(anchor="w")
-    detail = tk.Label(words, text=app, bg=CARD, fg=MUTED, font=("Segoe UI", 10),
+    detail = tk.Label(words, text=name, bg=CARD, fg=MUTED, font=("Segoe UI", 10),
                       wraplength=280, justify="left")
     detail.pack(anchor="w")
+    tk.Label(words, text=who(app), bg=CARD, fg=LIME if app["basis"] and app["basis"][0] != "hash" else RED,
+             font=("Segoe UI", 9), wraplength=280, justify="left").pack(anchor="w")
 
     buttons = tk.Frame(card, bg=CARD)
     buttons.pack(fill="x")
@@ -408,15 +510,19 @@ def show_popup(app, pid, path):
         detail.config(text=message, fg=LIME if message == "App closed." else RED)
         win.after(2500, done)
 
-    def rule(model, other):
-        jobs.put(lambda: save_rule(model, other, app))
+    def rule(model):
+        jobs.put(lambda: save_rule(model, app))
         done()
 
+    if app["basis"]:
+        allow = ("Always allow", lambda: rule("Trusted"), PANEL, LIME, "#2b382f")
+    else:   # never offer to auto-allow an app that failed verification
+        allow = ("Can't always allow", lambda: None, PANEL, MUTED, PANEL)
     choices = (
         ("Continue", done, PANEL, TEXT, "#2b382f"),
         ("Stop now", stop, RED, CARD, "#ff8f8f"),
-        ("Always allow", lambda: rule("Trusted", "Blocked"), PANEL, LIME, "#2b382f"),
-        ("Always block", lambda: rule("Blocked", "Trusted"), PANEL, RED, "#2b382f"),
+        allow,
+        ("Always block", lambda: rule("Blocked"), PANEL, RED, "#2b382f"),
     )
     for i, (text, command, bg, fg, hover) in enumerate(choices):
         pill(buttons, text, command, bg, fg, hover).grid(
@@ -449,7 +555,7 @@ def poll():
         pid = started.get()
         jobs.put(lambda p=pid: new_use(p))
     while not alerts.empty():
-        show_popup(*alerts.get())
+        show_popup(alerts.get())
     root.after(300, poll)
 
 def sign_out():

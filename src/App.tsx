@@ -6,6 +6,15 @@ import type { Schema } from '../amplify/data/resource';
 const client = generateClient<Schema>();
 type Permission = 'allow' | 'ask' | 'block';
 type CameraEvent = Schema['CameraEvent']['type'];
+type Rule = Schema['TrustedApp']['type'] | Schema['BlockedApp']['type'];
+type Identity = {
+  appName?: string | null; packageFamily?: string | null; signer?: string | null; publisher?: string | null;
+  sha256?: string | null; path?: string | null; verification?: string | null;
+};
+type Kind = 'package' | 'publisher' | 'hash';
+type Basis = { kind: Kind; value: string };
+// One app = one verified identity. A fake chrome.exe is a different app from real Chrome.
+type Entry = { id: string; name: string; basis: Basis | null; sample: Identity; legacy: boolean };
 
 const FRIENDLY: Record<string, string> = {
   'windowscamera.exe': 'Windows Camera', 'chrome.exe': 'Google Chrome', 'msedge.exe': 'Microsoft Edge',
@@ -27,6 +36,46 @@ const HELP: Record<Permission, string> = {
 const key = (name: string) => name.trim().toLowerCase();
 const unknown = (name: string) => /^PID \d+$/i.test(name);
 const friendly = (name: string) => (unknown(name) ? 'Unidentified app' : FRIENDLY[key(name)] ?? name.replace(/\.exe$/i, ''));
+const clean = (value?: string | null) => (value ?? '').trim();
+
+// Same rules as agent.py / identity.trust_basis. Allow rules only ever match a basis.
+function basisOfEvent(e: Identity): Basis | null {
+  if (e.verification !== 'Valid' && e.verification !== 'NotSigned') return null; // verification failed
+  if (clean(e.packageFamily)) return { kind: 'package', value: key(clean(e.packageFamily)) };
+  if (e.verification === 'Valid' && clean(e.signer)) return { kind: 'publisher', value: clean(e.signer) };
+  if (e.verification === 'NotSigned' && clean(e.sha256)) return { kind: 'hash', value: key(clean(e.sha256)) };
+  return null;
+}
+function basisOfRule(r: Identity): Basis | null {
+  if (clean(r.packageFamily)) return { kind: 'package', value: key(clean(r.packageFamily)) };
+  if (clean(r.signer)) return { kind: 'publisher', value: clean(r.signer) };
+  if (clean(r.sha256)) return { kind: 'hash', value: key(clean(r.sha256)) };
+  return null; // old name-only rule
+}
+const entryId = (name: string, basis: Basis | null, sha?: string | null) =>
+  basis ? `${basis.kind}:${basis.value}${basis.kind === 'publisher' ? `:${key(name)}` : ''}` : `unverified:${key(name)}:${key(clean(sha))}`;
+const allowsEntry = (r: Rule, e: Entry) => {
+  const b = basisOfRule(r);
+  return !!b && !!e.basis && b.kind === e.basis.kind && b.value === e.basis.value
+    && (b.kind !== 'publisher' || key(r.appName) === key(e.name));
+};
+const blocksEntry = (r: Rule, e: Entry) => {
+  const b = basisOfRule(r);
+  if (!b) return key(r.appName) === key(e.name); // old block rules still match by name
+  if (b.kind === 'package') return key(clean(e.sample.packageFamily)) === b.value;
+  if (b.kind === 'publisher') return clean(e.sample.signer) === b.value && key(r.appName) === key(e.name);
+  return key(clean(e.sample.sha256)) === b.value;
+};
+const title = (name: string, basis: Basis | null) =>
+  basis && basis.kind !== 'hash' ? friendly(name) : unknown(name) ? 'Unidentified app' : name; // never a friendly name for unverified apps
+function who(e: Identity, basis: Basis | null, legacy = false) {
+  if (legacy) return 'Old name-only rule. You will be asked next time it uses the camera.';
+  if (basis?.kind === 'package') return `Store app · ${clean(e.packageFamily)}`;
+  if (basis?.kind === 'publisher') return `Verified publisher · ${clean(e.publisher) || clean(e.signer)}`;
+  if (basis?.kind === 'hash') return `Unsigned · fingerprint ${clean(e.sha256).slice(0, 12)}`;
+  if (!e.verification) return 'Recorded before identity checks';
+  return `Could not verify${e.verification ? ` (${e.verification})` : ''}`;
+}
 const time = (value?: string | null) => (value ? Date.parse(value) || 0 : 0);
 const clock = (value: number) => new Date(value).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
 function day(value: number) {
@@ -46,6 +95,7 @@ const CSS = `
 .wg p{margin:0}.wg .muted{color:#9fb0a4}
 .wg button{font:600 15px "Segoe UI",sans-serif;border:1px solid #36443a;background:transparent;color:#eef4ef;border-radius:10px;padding:10px 18px;cursor:pointer}
 .wg button:hover:not(:disabled){background:#243028}
+.wg button:disabled{opacity:.45;cursor:not-allowed}
 .wg button:focus-visible{outline:3px solid #b5f36a;outline-offset:2px}
 .wg .card{background:#171e19;border:1px solid #29342c;border-radius:14px;padding:16px 18px;margin-top:12px}
 .wg .row{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap}
@@ -79,30 +129,54 @@ export default function App() {
   }, []);
 
   const history = [...events].sort((a, b) => time(b.usedAt) - time(a.usedAt));
-  const apps = new Map<string, string>();
-  [...history, ...allowed, ...blocked].forEach((item) => {
-    if (item.appName && !unknown(item.appName)) apps.set(key(item.appName), item.appName.trim());
+  const apps = new Map<string, Entry>();
+  const add = (entry: Entry) => { if (!apps.has(entry.id)) apps.set(entry.id, entry); };
+  history.forEach((e) => {
+    if (!e.appName || unknown(e.appName)) return;
+    const basis = basisOfEvent(e);
+    add({ id: entryId(e.appName, basis, e.sha256), name: e.appName.trim(), basis, sample: e, legacy: false });
   });
-  const permissionOf = (name: string): Permission =>
-    blocked.some((a) => key(a.appName) === key(name)) ? 'block'
-      : allowed.some((a) => key(a.appName) === key(name)) ? 'allow' : 'ask';
+  [...allowed, ...blocked].forEach((r) => {
+    const basis = basisOfRule(r);
+    const legacy = !basis;
+    if (legacy && [...apps.values()].some((e) => key(e.name) === key(r.appName))) return; // shown on that app's card
+    add({ id: legacy ? `name:${key(r.appName)}` : entryId(r.appName, basis), name: r.appName.trim(), basis, sample: r, legacy });
+  });
+  const permissionOf = (e: Entry): Permission =>
+    blocked.some((r) => blocksEntry(r, e)) ? 'block' : allowed.some((r) => allowsEntry(r, e)) ? 'allow' : 'ask';
+  const reconfirm = (e: Entry) =>
+    !e.legacy && allowed.some((r) => !basisOfRule(r) && key(r.appName) === key(e.name));
 
-  async function setPermission(name: string, permission: Permission) {
+  function ruleInput(e: Entry, forBlock: boolean) {
+    const s = e.sample;
+    const input: { appName: string; path?: string; publisher?: string; packageFamily?: string; signer?: string; sha256?: string } =
+      { appName: e.name };
+    if (clean(s.path)) input.path = clean(s.path);
+    if (e.basis && e.basis.kind !== 'hash' && clean(s.publisher)) input.publisher = clean(s.publisher);
+    if (e.basis?.kind === 'package') input.packageFamily = clean(s.packageFamily);
+    else if (e.basis?.kind === 'publisher') input.signer = clean(s.signer);
+    else if (e.basis?.kind === 'hash' || (forBlock && clean(s.sha256))) input.sha256 = clean(s.sha256);
+    return input;
+  }
+
+  async function setPermission(entry: Entry, permission: Permission) {
     setSaving(true);
     setError('');
     try {
-      const match = (a: { appName: string }) => key(a.appName) === key(name);
-      if (permission === 'allow' && !allowed.some(match)) {
-        const result = await client.models.TrustedApp.create({ appName: name });
+      if (permission === 'allow' && !entry.basis) throw new Error('This app could not be verified, so it cannot be always allowed.');
+      if (permission === 'allow' && !allowed.some((r) => allowsEntry(r, entry))) {
+        const result = await client.models.TrustedApp.create(ruleInput(entry, false));
         if (result.errors) throw new Error(result.errors[0].message);
       }
-      if (permission === 'block' && !blocked.some(match)) {
-        const result = await client.models.BlockedApp.create({ appName: name });
+      if (permission === 'block' && !blocked.some((r) => blocksEntry(r, entry))) {
+        const result = await client.models.BlockedApp.create(ruleInput(entry, true));
         if (result.errors) throw new Error(result.errors[0].message);
       }
       const removals = [
-        ...(permission === 'allow' ? [] : allowed.filter(match).map((a) => client.models.TrustedApp.delete({ id: a.id }))),
-        ...(permission === 'block' ? [] : blocked.filter(match).map((a) => client.models.BlockedApp.delete({ id: a.id }))),
+        ...(permission === 'allow' ? [] : allowed.filter((r) => allowsEntry(r, entry)).map((a) => client.models.TrustedApp.delete({ id: a.id }))),
+        // replacing an old name-only allow rule with an identity rule
+        ...(permission === 'allow' ? allowed.filter((r) => !basisOfRule(r) && key(r.appName) === key(entry.name)).map((a) => client.models.TrustedApp.delete({ id: a.id })) : []),
+        ...(permission === 'block' ? [] : blocked.filter((r) => blocksEntry(r, entry)).map((a) => client.models.BlockedApp.delete({ id: a.id }))),
       ];
       const failed = (await Promise.all(removals)).find((r) => r.errors);
       if (failed?.errors) throw new Error(failed.errors[0].message);
@@ -128,7 +202,7 @@ export default function App() {
         <div className="card">
           <p className="muted">Last camera use</p>
           <p className="name">
-            {latest ? `${friendly(latest.appName ?? '')}, ${day(time(latest.usedAt))} at ${clock(time(latest.usedAt))}` : 'Nothing recorded yet'}
+            {latest ? `${title(latest.appName ?? '', basisOfEvent(latest))}, ${day(time(latest.usedAt))} at ${clock(time(latest.usedAt))}` : 'Nothing recorded yet'}
           </p>
         </div>
 
@@ -136,22 +210,29 @@ export default function App() {
         <p className="muted">Pick one choice for each app.</p>
         {error && <p className="error" role="alert">{error}</p>}
         {apps.size === 0 && <div className="card muted">Apps appear here after they use your camera.</div>}
-        {[...apps.values()].map((name) => {
-          const current = permissionOf(name);
+        {[...apps.values()].map((entry) => {
+          const current = permissionOf(entry);
+          const label = title(entry.name, entry.basis);
           return (
-            <div className="card row" key={key(name)}>
+            <div className="card row" key={entry.id}>
               <div>
-                <p className="name">{friendly(name)}</p>
+                <p className="name">{label}</p>
+                <p className="muted">{who(entry.sample, entry.basis, entry.legacy)}</p>
                 <p className="muted">{HELP[current]}</p>
+                {reconfirm(entry) && current === 'ask' && <p className="tag warn">Old allow rule. Choose Allow again to confirm.</p>}
               </div>
-              <div className="seg" role="group" aria-label={`Permission for ${friendly(name)}`}>
-                {CHOICES.map(([value, label]) => (
-                  <button key={value} type="button" disabled={saving} aria-pressed={current === value}
-                    className={`${value}${current === value ? ' on' : ''}`}
-                    onClick={() => { if (current !== value) void setPermission(name, value); }}>
-                    {label}
-                  </button>
-                ))}
+              <div className="seg" role="group" aria-label={`Permission for ${label}`}>
+                {CHOICES.map(([value, text]) => {
+                  const cantAllow = value === 'allow' && !entry.basis;
+                  return (
+                    <button key={value} type="button" disabled={saving || cantAllow} aria-pressed={current === value}
+                      title={cantAllow ? 'This app could not be verified, so it cannot be always allowed.' : undefined}
+                      className={`${value}${current === value ? ' on' : ''}`}
+                      onClick={() => { if (current !== value) void setPermission(entry, value); }}>
+                      {text}
+                    </button>
+                  );
+                })}
               </div>
             </div>
           );
@@ -169,8 +250,8 @@ export default function App() {
               {newDay && <h2 style={{ fontSize: 16, marginTop: 20 }}>{day(when)}</h2>}
               <div className="card row">
                 <div>
-                  <p className="name">{friendly(event.appName ?? '')}</p>
-                  <p className="muted">{when ? clock(when) : ''} on {event.device || 'unknown device'}</p>
+                  <p className="name">{title(event.appName ?? '', basisOfEvent(event))}</p>
+                  <p className="muted">{when ? clock(when) : ''} on {event.device || 'unknown device'} · {who(event, basisOfEvent(event))}</p>
                 </div>
                 <span className={`tag ${tone}`}>{label}</span>
               </div>
