@@ -66,15 +66,14 @@ const blocksEntry = (r: Rule, e: Entry) => {
   if (b.kind === 'publisher') return clean(e.sample.signer) === b.value && key(r.appName) === key(e.name);
   return key(clean(e.sample.sha256)) === b.value;
 };
-const title = (name: string, basis: Basis | null) =>
-  basis && basis.kind !== 'hash' ? friendly(name) : unknown(name) ? 'Unidentified app' : name; // never a friendly name for unverified apps
+const isVerified = (basis: Basis | null) => basis?.kind === 'publisher' || basis?.kind === 'package';
+const title = (name: string, basis: Basis | null, mismatch = false) =>
+  !mismatch && isVerified(basis) ? friendly(name) : unknown(name) ? 'Unidentified app' : name;
 function who(e: Identity, basis: Basis | null, legacy = false) {
-  if (legacy) return 'Old name-only rule. You will be asked next time it uses the camera.';
-  if (basis?.kind === 'package') return `Store app · ${clean(e.packageFamily)}`;
-  if (basis?.kind === 'publisher') return `Verified publisher · ${clean(e.publisher) || clean(e.signer)}`;
-  if (basis?.kind === 'hash') return `Unsigned · fingerprint ${clean(e.sha256).slice(0, 12)}`;
-  if (!e.verification) return 'Recorded before identity checks';
-  return `Could not verify${e.verification ? ` (${e.verification})` : ''}`;
+  if (legacy) return 'Unverified';
+  if (basis?.kind === 'publisher') return `Verified: ${clean(e.publisher) || clean(e.signer)}`;
+  if (basis?.kind === 'package') return `Verified: ${clean(e.publisher) || clean(e.packageFamily)}`;
+  return 'Unverified';
 }
 const time = (value?: string | null) => (value ? Date.parse(value) || 0 : 0);
 const clock = (value: number) => new Date(value).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
@@ -146,6 +145,15 @@ export default function App() {
     blocked.some((r) => blocksEntry(r, e)) ? 'block' : allowed.some((r) => allowsEntry(r, e)) ? 'allow' : 'ask';
   const reconfirm = (e: Entry) =>
     !e.legacy && allowed.some((r) => !basisOfRule(r) && key(r.appName) === key(e.name));
+  const hasMismatch = (e: Entry) =>
+    !e.legacy && !allowed.some((r) => allowsEntry(r, e))
+    && allowed.some((r) => !!basisOfRule(r) && key(r.appName) === key(e.name));
+  const eventMismatch = (e: CameraEvent) => {
+    if (!e.appName || unknown(e.appName) || !e.verification) return false;
+    const basis = basisOfEvent(e);
+    const entry: Entry = { id: '', name: e.appName.trim(), basis, sample: e, legacy: false };
+    return hasMismatch(entry);
+  };
 
   function ruleInput(e: Entry, forBlock: boolean) {
     const s = e.sample;
@@ -202,7 +210,7 @@ export default function App() {
         <div className="card">
           <p className="muted">Last camera use</p>
           <p className="name">
-            {latest ? `${title(latest.appName ?? '', basisOfEvent(latest))}, ${day(time(latest.usedAt))} at ${clock(time(latest.usedAt))}` : 'Nothing recorded yet'}
+            {latest ? `${title(latest.appName ?? '', basisOfEvent(latest), eventMismatch(latest))}, ${day(time(latest.usedAt))} at ${clock(time(latest.usedAt))}` : 'Nothing recorded yet'}
           </p>
         </div>
 
@@ -212,28 +220,38 @@ export default function App() {
         {apps.size === 0 && <div className="card muted">Apps appear here after they use your camera.</div>}
         {[...apps.values()].map((entry) => {
           const current = permissionOf(entry);
-          const label = title(entry.name, entry.basis);
+          const mismatch = hasMismatch(entry);
+          const label = title(entry.name, entry.basis, mismatch);
           return (
-            <div className="card row" key={entry.id}>
-              <div>
-                <p className="name">{label}</p>
-                <p className="muted">{who(entry.sample, entry.basis, entry.legacy)}</p>
-                <p className="muted">{HELP[current]}</p>
-                {reconfirm(entry) && current === 'ask' && <p className="tag warn">Old allow rule. Choose Allow again to confirm.</p>}
+            <div className="card" key={entry.id}>
+              <div className="row">
+                <div>
+                  <p className="name">{label}</p>
+                  <p style={{ color: isVerified(entry.basis) ? '#b5f36a' : '#ff9a9a', fontSize: 14, fontWeight: 600 }}>
+                    {who(entry.sample, entry.basis, entry.legacy)}
+                  </p>
+                  <p className="muted">{HELP[current]}</p>
+                  {reconfirm(entry) && current === 'ask' && <p className="tag warn">Old allow rule. Choose Allow again to confirm.</p>}
+                </div>
+                <div className="seg" role="group" aria-label={`Permission for ${label}`}>
+                  {CHOICES.map(([value, text]) => {
+                    const cantAllow = value === 'allow' && !entry.basis;
+                    return (
+                      <button key={value} type="button" disabled={saving || cantAllow} aria-pressed={current === value}
+                        title={cantAllow ? 'This app could not be verified, so it cannot be always allowed.' : undefined}
+                        className={`${value}${current === value ? ' on' : ''}`}
+                        onClick={() => { if (current !== value) void setPermission(entry, value); }}>
+                        {text}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-              <div className="seg" role="group" aria-label={`Permission for ${label}`}>
-                {CHOICES.map(([value, text]) => {
-                  const cantAllow = value === 'allow' && !entry.basis;
-                  return (
-                    <button key={value} type="button" disabled={saving || cantAllow} aria-pressed={current === value}
-                      title={cantAllow ? 'This app could not be verified, so it cannot be always allowed.' : undefined}
-                      className={`${value}${current === value ? ' on' : ''}`}
-                      onClick={() => { if (current !== value) void setPermission(entry, value); }}>
-                      {text}
-                    </button>
-                  );
-                })}
-              </div>
+              {mismatch && (
+                <p className="error" role="alert" style={{ marginTop: 10 }}>
+                  Warning: Different identity from your trusted {entry.name}. This may be a fake or tampered app.
+                </p>
+              )}
             </div>
           );
         })}
@@ -245,15 +263,24 @@ export default function App() {
           const when = time(event.usedAt);
           const [label, tone] = RESULTS[event.action ?? ''] ?? ['Recorded', 'info'];
           const newDay = index === 0 || day(when) !== day(time(shown[index - 1].usedAt));
+          const basis = basisOfEvent(event);
+          const mismatch = eventMismatch(event);
           return (
             <div key={event.id}>
               {newDay && <h2 style={{ fontSize: 16, marginTop: 20 }}>{day(when)}</h2>}
-              <div className="card row">
-                <div>
-                  <p className="name">{title(event.appName ?? '', basisOfEvent(event))}</p>
-                  <p className="muted">{when ? clock(when) : ''} on {event.device || 'unknown device'} · {who(event, basisOfEvent(event))}</p>
+              <div className="card">
+                <div className="row">
+                  <div>
+                    <p className="name">{title(event.appName ?? '', basis, mismatch)}</p>
+                    <p className="muted">{when ? clock(when) : ''} on {event.device || 'unknown device'} · {who(event, basis)}</p>
+                  </div>
+                  <span className={`tag ${tone}`}>{label}</span>
                 </div>
-                <span className={`tag ${tone}`}>{label}</span>
+                {mismatch && (
+                  <p className="error" role="alert" style={{ marginTop: 10 }}>
+                    Warning: Different identity from your trusted {event.appName}. This may be a fake or tampered app.
+                  </p>
+                )}
               </div>
             </div>
           );

@@ -387,6 +387,12 @@ def block(app):
     closed = app["path"] is not None and close_app(app["pid"], app["path"]) == "App closed."
     record(app, "Blocked" if closed else "Block failed")
 
+def has_identity_mismatch(app):
+    """True when an app shares a name with a verified trusted rule but has a different identity."""
+    if any(allows(r, app) for r in rules["Trusted"]):
+        return False
+    return any(rule_kind(r) is not None and same_name(r, app) for r in rules["Trusted"])
+
 def new_use(pid):
     handled.discard(pid)
     app = describe(pid)
@@ -399,6 +405,7 @@ def new_use(pid):
     elif any(allows(r, app) for r in rules["Trusted"]):
         record(app, "Allowed")
     else:
+        app["mismatch"] = has_identity_mismatch(app)
         alerts.put(app)
         record(app, "Asked")
 
@@ -443,15 +450,13 @@ def popup_key(app):
     return app["basis"] or ("unverified", app["name"].lower(), app["info"]["sha256"])
 
 def who(app):
-    """One line saying how sure we are about the app."""
+    """Show 'Verified: <publisher>' or 'Unverified'."""
     info, basis = app["info"], app["basis"]
-    if basis and basis[0] == "package":
-        return "Store app: " + info["package_family_name"]
     if basis and basis[0] == "publisher":
-        return "Verified publisher: " + (info["publisher"] or info["signer_subject"])
-    if basis:
-        return "Unsigned app (no verified publisher)"
-    return "Could not verify this app ({})".format(info["status"])
+        return "Verified: " + (info["publisher"] or info["signer_subject"])
+    if basis and basis[0] == "package":
+        return "Verified: " + (info["publisher"] or info["package_family_name"])
+    return "Unverified"
 
 def show_popup(app):
     key = popup_key(app)
@@ -497,6 +502,10 @@ def show_popup(app):
     detail.pack(anchor="w")
     tk.Label(words, text=who(app), bg=CARD, fg=LIME if app["basis"] and app["basis"][0] != "hash" else RED,
              font=("Segoe UI", 9), wraplength=280, justify="left").pack(anchor="w")
+    if app.get("mismatch"):
+        tk.Label(card, text="Warning: Different identity from your trusted {}. This may be a fake or tampered app.".format(name),
+                 bg="#3a1e1e", fg="#ffb4b4", font=("Segoe UI Semibold", 9),
+                 wraplength=360, justify="left", padx=10, pady=8).pack(fill="x", pady=(0, 12))
 
     buttons = tk.Frame(card, bg=CARD)
     buttons.pack(fill="x")
