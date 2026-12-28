@@ -29,6 +29,20 @@ const schema = a.schema({
   BlockedApp: a
     .model({ appName: a.string().required(), ...identity })
     .authorization((allow) => [allow.owner()]),
+  SecurityReport: a
+    .model({
+      device: a.string().required(),
+      scanType: a.string(), // 'fast' | 'defender'
+      status: a.string(), // 'requested' | 'scanning' | 'complete' | 'failed'
+      riskLevel: a.string(), // 'safe' | 'warn' | 'high'
+      summary: a.string(),
+      adBlockActive: a.boolean(),
+      defenderActive: a.boolean(),
+      firewallActive: a.boolean(),
+      findingsJson: a.string(),
+      scannedAt: a.datetime(),
+    })
+    .authorization((allow) => [allow.owner()]),
 });
 
 export type Schema = ClientSchema<typeof schema>;

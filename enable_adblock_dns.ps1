@@ -1,0 +1,26 @@
+# Enable system-wide Ad & Malware Blocking DNS (AdGuard DNS) on active IPv4 adapters.
+# Run in an Administrator PowerShell window. Reversible with disable_adblock_dns.ps1.
+$ErrorActionPreference = 'Stop'
+
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator
+)
+if (-not $isAdmin) {
+    Write-Host "Please run PowerShell as Administrator to change Windows DNS settings." -ForegroundColor Yellow
+    exit 1
+}
+
+$adapters = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.HardwareInterface -eq $true }
+if (-not $adapters) {
+    Write-Host "No active network adapters found." -ForegroundColor Yellow
+    exit 1
+}
+
+foreach ($adapter in $adapters) {
+    Set-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -ServerAddresses @('94.140.14.14', '94.140.15.15')
+    Write-Host "AdGuard Ad & Malware Blocking DNS enabled on: $($adapter.Name)" -ForegroundColor Green
+}
+
+Clear-DnsClientCache
+Write-Host "Done. Ads, trackers, and known malware domains are now blocked system-wide." -ForegroundColor Green
+Write-Host "Run .\disable_adblock_dns.ps1 anytime to revert back to automatic DNS."

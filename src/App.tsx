@@ -5,7 +5,18 @@ import type { Schema } from '../amplify/data/resource';
 
 const client = generateClient<Schema>();
 type Permission = 'allow' | 'ask' | 'block';
+type Tab = 'camera' | 'security';
 type CameraEvent = Schema['CameraEvent']['type'];
+type SecurityReport = Schema['SecurityReport']['type'];
+type Finding = {
+  severity: 'high' | 'warn' | 'info';
+  category: string;
+  title: string;
+  detail: string;
+  path?: string | null;
+  verified?: boolean;
+  publisher?: string | null;
+};
 type Rule = Schema['TrustedApp']['type'] | Schema['BlockedApp']['type'];
 type Identity = {
   appName?: string | null; packageFamily?: string | null; signer?: string | null; publisher?: string | null;
@@ -107,12 +118,18 @@ const CSS = `
 .wg .good{background:#233519;color:#b5f36a}.wg .info{background:#182a3b;color:#8fc7ff}
 .wg .bad{background:#3a1e1e;color:#ff9a9a}.wg .warn{background:#3a2f15;color:#ffd166}
 .wg .error{background:#3a1e1e;color:#ffb4b4;border-radius:10px;padding:12px}
+.wg .tabs{display:flex;gap:8px;margin-bottom:20px}
+.wg .tabs button.on{background:#b5f36a;border-color:#b5f36a;color:#10160f}
+.wg .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-top:12px}
+.wg .code{background:#0f1411;border:1px solid #29342c;border-radius:8px;padding:10px 12px;font:13px/1.5 Consolas,monospace;color:#b5f36a;margin-top:8px;overflow-x:auto}
 `;
 
 export default function App() {
+  const [tab, setTab] = useState<Tab>('camera');
   const [events, setEvents] = useState<CameraEvent[]>([]);
   const [allowed, setAllowed] = useState<Schema['TrustedApp']['type'][]>([]);
   const [blocked, setBlocked] = useState<Schema['BlockedApp']['type'][]>([]);
+  const [reports, setReports] = useState<SecurityReport[]>([]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [limit, setLimit] = useState(10);
@@ -123,6 +140,10 @@ export default function App() {
       client.models.CameraEvent.observeQuery().subscribe({ next: ({ items }) => setEvents([...items]) }),
       client.models.TrustedApp.observeQuery().subscribe({ next: ({ items }) => setAllowed([...items]) }),
       client.models.BlockedApp.observeQuery().subscribe({ next: ({ items }) => setBlocked([...items]) }),
+      client.models.SecurityReport.observeQuery().subscribe({
+        next: ({ items }) => setReports([...items]),
+        error: () => { /* SecurityReport not deployed yet */ },
+      }),
     ];
     return () => subs.forEach((sub) => sub.unsubscribe());
   }, []);
@@ -197,6 +218,40 @@ export default function App() {
 
   const latest = history[0];
   const shown = history.slice(0, limit);
+  const sortedReports = [...reports].sort((a, b) => time(b.scannedAt ?? b.updatedAt) - time(a.scannedAt ?? a.updatedAt));
+  const latestReport = sortedReports[0];
+  const scanBusy = latestReport?.status === 'requested' || latestReport?.status === 'scanning';
+  const findings: Finding[] = (() => {
+    if (!latestReport?.findingsJson) return [];
+    try {
+      const parsed = JSON.parse(latestReport.findingsJson);
+      if (!Array.isArray(parsed)) return [];
+      const order: Record<string, number> = { high: 0, warn: 1, info: 2 };
+      return [...parsed].sort((a, b) => (order[a.severity] ?? 3) - (order[b.severity] ?? 3));
+    } catch {
+      return [];
+    }
+  })();
+
+  async function requestScan(scanType: 'fast' | 'defender') {
+    setSaving(true);
+    setError('');
+    try {
+      const device = latest?.device || 'any';
+      const result = await client.models.SecurityReport.create({
+        device,
+        scanType,
+        status: 'requested',
+        summary: scanType === 'defender' ? 'Waiting for laptop to run Windows Defender Quick Scan...' : 'Waiting for laptop to run security scan...',
+        scannedAt: new Date().toISOString(),
+      });
+      if (result.errors) throw new Error(result.errors[0].message);
+    } catch (e) {
+      setError(`Could not start scan. Make sure the latest Amplify schema is deployed. ${e instanceof Error ? e.message : ''}`);
+    } finally {
+      setSaving(false);
+    }
+  }
 
   return (
     <div className="wg">
@@ -207,6 +262,106 @@ export default function App() {
           <button type="button" onClick={signOut}>Sign out</button>
         </header>
 
+        <nav className="tabs" aria-label="Dashboard sections">
+          <button type="button" className={tab === 'camera' ? 'on' : ''} onClick={() => setTab('camera')}>Camera Guard</button>
+          <button type="button" className={tab === 'security' ? 'on' : ''} onClick={() => setTab('security')}>Device Security &amp; Ad Blocker</button>
+        </nav>
+
+        {error && <p className="error" role="alert" style={{ marginBottom: 14 }}>{error}</p>}
+
+        {tab === 'security' ? (
+          <>
+            <div className="card">
+              <div className="row">
+                <div>
+                  <p className="muted">Laptop security scan</p>
+                  <p className="name">
+                    {latestReport ? latestReport.summary || 'Scan recorded' : 'No security scan run yet'}
+                  </p>
+                  {latestReport?.scannedAt && (
+                    <p className="muted">
+                      {latestReport.device} · {day(time(latestReport.scannedAt))} at {clock(time(latestReport.scannedAt))}
+                    </p>
+                  )}
+                </div>
+                {latestReport && (
+                  <span className={`tag ${latestReport.status === 'complete' ? (latestReport.riskLevel === 'high' ? 'bad' : latestReport.riskLevel === 'warn' ? 'warn' : 'good') : 'info'}`}>
+                    {latestReport.status === 'complete'
+                      ? (latestReport.riskLevel === 'high' ? 'Action needed' : latestReport.riskLevel === 'warn' ? 'Warnings' : 'Protected')
+                      : latestReport.status === 'failed' ? 'Failed' : 'Scanning...'}
+                  </span>
+                )}
+              </div>
+              <div className="seg" style={{ marginTop: 14, flexWrap: 'wrap' }}>
+                <button type="button" disabled={saving || scanBusy} className="allow on" onClick={() => void requestScan('fast')}>
+                  {scanBusy ? 'Scan in progress...' : 'Fast Security Scan'}
+                </button>
+                <button type="button" disabled={saving || scanBusy} onClick={() => void requestScan('defender')}>
+                  Run Defender Quick Scan
+                </button>
+              </div>
+            </div>
+
+            {latestReport?.status === 'complete' && (
+              <div className="grid">
+                <div className="card" style={{ marginTop: 0 }}>
+                  <p className="muted">Windows Defender</p>
+                  <p className="name" style={{ color: latestReport.defenderActive ? '#b5f36a' : '#ff9a9a' }}>
+                    {latestReport.defenderActive ? 'Real-time On' : 'Check Defender'}
+                  </p>
+                </div>
+                <div className="card" style={{ marginTop: 0 }}>
+                  <p className="muted">Windows Firewall</p>
+                  <p className="name" style={{ color: latestReport.firewallActive ? '#b5f36a' : '#ff9a9a' }}>
+                    {latestReport.firewallActive ? 'Enabled' : 'Disabled'}
+                  </p>
+                </div>
+                <div className="card" style={{ marginTop: 0 }}>
+                  <p className="muted">Ad &amp; Malware DNS</p>
+                  <p className="name" style={{ color: latestReport.adBlockActive ? '#b5f36a' : '#ffd166' }}>
+                    {latestReport.adBlockActive ? 'Blocking Active' : 'Not Enabled'}
+                  </p>
+                </div>
+              </div>
+            )}
+
+            <h2>Scan Findings</h2>
+            <p className="muted">Checks viruses (Defender), unauthorized or unsigned running apps, startup items, remote-access tools, and document-spawned scripts.</p>
+            {latestReport?.status === 'complete' && findings.length === 0 && (
+              <div className="card muted">No threats, adware hijacks, or suspicious programs found on your laptop.</div>
+            )}
+            {!latestReport && (
+              <div className="card muted">Click “Fast Security Scan” while Webcam Guard is running on your laptop.</div>
+            )}
+            {findings.map((f, idx) => (
+              <div className="card" key={`${f.category}-${f.title}-${idx}`}>
+                <div className="row">
+                  <div>
+                    <p className="name">{f.title}</p>
+                    <p className="muted">{f.category} · {f.verified && f.publisher ? `Verified: ${f.publisher}` : 'Unverified'}</p>
+                    <p className="muted" style={{ marginTop: 4 }}>{f.detail}</p>
+                    {f.path && <p className="muted" style={{ fontSize: 13, wordBreak: 'break-all' }}>{f.path}</p>}
+                  </div>
+                  <span className={`tag ${f.severity === 'high' ? 'bad' : f.severity === 'warn' ? 'warn' : 'info'}`}>
+                    {f.severity === 'high' ? 'High risk' : f.severity === 'warn' ? 'Warning' : 'Info'}
+                  </span>
+                </div>
+              </div>
+            ))}
+
+            <h2>System-Wide Ad Blocker</h2>
+            <div className="card">
+              <p className="name">Block ads &amp; malicious domains across browsers, apps, and documents</p>
+              <p className="muted" style={{ marginTop: 4 }}>
+                Uses AdGuard DNS (94.140.14.14 / 94.140.15.15) to block ad networks, trackers, and malware domains without breaking HTTPS certificates. Run in Administrator PowerShell from your Webcam Guard folder:
+              </p>
+              <div className="code">.\enable_adblock_dns.ps1</div>
+              <p className="muted" style={{ marginTop: 10 }}>To revert back to automatic DNS anytime:</p>
+              <div className="code">.\disable_adblock_dns.ps1</div>
+            </div>
+          </>
+        ) : (
+          <>
         <div className="card">
           <p className="muted">Last camera use</p>
           <p className="name">
@@ -216,7 +371,6 @@ export default function App() {
 
         <h2>Who can use your camera?</h2>
         <p className="muted">Pick one choice for each app.</p>
-        {error && <p className="error" role="alert">{error}</p>}
         {apps.size === 0 && <div className="card muted">Apps appear here after they use your camera.</div>}
         {[...apps.values()].map((entry) => {
           const current = permissionOf(entry);
@@ -289,6 +443,8 @@ export default function App() {
           <p style={{ marginTop: 16 }}>
             <button type="button" onClick={() => setLimit(limit + 20)}>Show older events</button>
           </p>
+        )}
+          </>
         )}
       </main>
     </div>

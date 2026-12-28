@@ -13,6 +13,7 @@ import security_guard
 import system_health
 import privacy_guard
 import alert_guard
+import scanner
 
 DEBUG = "--debug" in sys.argv
 
@@ -172,9 +173,14 @@ def graphql(query, variables=None):
 RULE_FIELDS = "id appName packageFamily signer publisher sha256 path owner createdAt updatedAt"
 EVENT_FIELDS = ("id appName device usedAt action packageFamily signer publisher sha256 path "
                 "verification owner createdAt updatedAt")
+REPORT_FIELDS = ("id device scanType status riskLevel summary adBlockActive defenderActive "
+                 "firewallActive findingsJson scannedAt owner createdAt updatedAt")
 CREATE = """mutation($input: CreateCameraEventInput!) {
   createCameraEvent(input: $input) { %s }
 }""" % EVENT_FIELDS
+UPDATE_REPORT = """mutation($input: UpdateSecurityReportInput!) {
+  updateSecurityReport(input: $input) { %s }
+}""" % REPORT_FIELDS
 
 # ---------- Sign in (remembered, encrypted for this Windows user) ----------
 CACHE_DIR = os.path.join(os.environ["APPDATA"], "WebcamGuard")
@@ -386,6 +392,7 @@ startup_alerts = queue.Queue()  # read-only alerts for newly added startup apps
 health_alerts = queue.Queue()   # read-only alerts for Defender/Firewall/proxy/hosts changes
 privacy_alerts = queue.Queue()  # read-only alerts for microphone and remote-access tools
 open_popups = set()
+scan_lock = threading.Lock()
 rules = load_rules_cache(user.username)  # last known rules, encrypted per user
 handled = set()         # blocked process IDs already dealt with
 
@@ -595,8 +602,55 @@ def enforce():
         if app["path"] and any(blocks(r, app) for r in rules["Blocked"]):
             block(app)
 
+def run_requested_scan(report_id, scan_type):
+    """Run an on-demand security scan in a background thread so camera enforcement never blocks."""
+    try:
+        result = scanner.run_scan(scan_type=scan_type)
+        result["id"] = report_id
+        graphql(UPDATE_REPORT, {"input": result})
+    except Exception as error:
+        try:
+            graphql(UPDATE_REPORT, {"input": {
+                "id": report_id, "device": platform.node(), "status": "failed",
+                "summary": "Scan failed: {}".format(error),
+                "scannedAt": datetime.now(timezone.utc).isoformat(),
+            }})
+        except Exception:
+            pass
+    finally:
+        scan_lock.release()
+
+def check_scan_requests():
+    """Check AWS for a pending SecurityReport requested from the dashboard."""
+    if not scan_lock.acquire(blocking=False):
+        return
+    started_thread = False
+    try:
+        data = graphql("query { listSecurityReports(limit: 50) { items { %s } } }" % REPORT_FIELDS)
+        items = data.get("listSecurityReports", {}).get("items") or []
+        me = platform.node().lower()
+        pending = [
+            r for r in items
+            if r and r.get("status") == "requested"
+            and (clean(r.get("device")).lower() in (me, "any", ""))
+        ]
+        if not pending:
+            return
+        req = pending[0]
+        scan_type = "defender" if req.get("scanType") == "defender" else "fast"
+        graphql(UPDATE_REPORT, {"input": {
+            "id": req["id"], "device": platform.node(), "status": "scanning",
+            "summary": "Scanning your laptop...",
+        }})
+        threading.Thread(target=run_requested_scan, args=(req["id"], scan_type), daemon=True).start()
+        started_thread = True
+    finally:
+        if not started_thread:
+            scan_lock.release()
+
 def worker():
     next_check = 0
+    next_scan_poll = 0
     next_privacy = 0
     next_startup = 0
     next_health = 0
@@ -631,6 +685,12 @@ def worker():
                 next_check = now + 3
                 enforce()
                 flush_queue(user.username)
+            if now >= next_scan_poll:
+                next_scan_poll = now + 8
+                try:
+                    check_scan_requests()
+                except Exception:
+                    pass
             if now >= next_privacy:
                 next_privacy = now + 5
                 try:
