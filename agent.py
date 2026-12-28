@@ -10,6 +10,7 @@ from botocore.exceptions import ClientError
 import winreg
 import identity
 import security_guard
+import system_health
 
 DEBUG = "--debug" in sys.argv
 
@@ -380,6 +381,7 @@ start_with_windows()
 jobs = queue.Queue()    # network work, done in one background thread
 alerts = queue.Queue()  # popups waiting to be shown
 startup_alerts = queue.Queue()  # read-only alerts for newly added startup apps
+health_alerts = queue.Queue()   # read-only alerts for Defender/Firewall/proxy/hosts changes
 open_popups = set()
 rules = load_rules_cache(user.username)  # last known rules, encrypted per user
 handled = set()         # blocked process IDs already dealt with
@@ -393,6 +395,13 @@ def describe(pid):
         risks = security_guard.assess_process(pid, info["path"], verified=info["verified"])
     except Exception:
         risks = []
+    if not info["verified"] and info.get("sha256"):
+        try:
+            rep = system_health.check_hash_reputation(info["sha256"])
+            if rep.get("status") == "malicious":
+                risks.insert(0, "Flagged by {}: {}".format(rep["source"], rep["detail"]))
+        except Exception:
+            pass
     return {"name": info["name"] or "PID {}".format(pid), "pid": pid, "path": info["path"],
             "info": info, "basis": identity.trust_basis(info), "risks": risks}
 
@@ -572,10 +581,15 @@ def enforce():
 def worker():
     next_check = 0
     next_startup = 0
+    next_health = 0
     try:
         startup_baseline = security_guard.snapshot_startup()
     except Exception:
         startup_baseline = {}
+    try:
+        health_baseline = system_health.snapshot_health()
+    except Exception:
+        health_baseline = None
     while True:
         try:
             try:
@@ -596,6 +610,17 @@ def worker():
                     startup_baseline = current
                 except Exception as error:
                     print("Startup monitor error:", error)
+            if now >= next_health:
+                next_health = now + 60
+                try:
+                    current_health = system_health.snapshot_health()
+                    if health_baseline is not None:
+                        warnings = system_health.evaluate_health_warnings(current_health, baseline=health_baseline)
+                        if warnings:
+                            health_alerts.put(warnings)
+                    health_baseline = current_health
+                except Exception as error:
+                    print("Health monitor error:", error)
         except Exception as error:
             print("AWS error:", error)
 
@@ -775,6 +800,45 @@ def show_startup_popup(entry):
     y = win.winfo_screenheight() - height - 60
     win.geometry("{}x{}+{}+{}".format(width, height, x, y))
 
+def show_health_popup(warnings):
+    key = ("health", tuple(warnings))
+    if key in open_popups:
+        return
+    open_popups.add(key)
+    win = tk.Toplevel(root)
+    win.overrideredirect(True)
+    win.attributes("-topmost", True)
+    win.configure(bg=RED)
+    card = tk.Frame(win, bg=CARD, padx=20, pady=16)
+    card.pack(fill="both", expand=True, padx=(5, 1), pady=1)
+
+    def done():
+        open_popups.discard(key)
+        win.destroy()
+
+    top = tk.Frame(card, bg=CARD)
+    top.pack(fill="x")
+    tk.Label(top, text="\u25cf  WEBCAM GUARD", bg=CARD, fg=LIME,
+             font=("Segoe UI Semibold", 9)).pack(side="left")
+    close_x = tk.Label(top, text="\u2715", bg=CARD, fg=MUTED, cursor="hand2",
+                       font=("Segoe UI", 11))
+    close_x.pack(side="right")
+    close_x.bind("<Button-1>", lambda e: done())
+
+    tk.Label(card, text="Security health warning", bg=CARD, fg=TEXT,
+             font=("Segoe UI Semibold", 14)).pack(anchor="w", pady=(12, 6))
+    for item in warnings:
+        tk.Label(card, text="\u2022  " + item, bg="#3a1e1e", fg="#ffb4b4",
+                 font=("Segoe UI Semibold", 9), wraplength=360, justify="left",
+                 padx=10, pady=6).pack(fill="x", pady=(0, 6))
+    pill(card, "Dismiss", done, PANEL, TEXT, "#2b382f").pack(fill="x", pady=(4, 0))
+
+    win.update_idletasks()
+    width, height = max(420, win.winfo_reqwidth()), win.winfo_reqheight()
+    x = win.winfo_screenwidth() - width - 20
+    y = win.winfo_screenheight() - height - 60
+    win.geometry("{}x{}+{}+{}".format(width, height, x, y))
+
 def poll():
     while not started.empty():
         pid = started.get()
@@ -783,6 +847,8 @@ def poll():
         show_popup(alerts.get())
     while not startup_alerts.empty():
         show_startup_popup(startup_alerts.get())
+    while not health_alerts.empty():
+        show_health_popup(health_alerts.get())
     root.after(300, poll)
 
 def sign_out():
