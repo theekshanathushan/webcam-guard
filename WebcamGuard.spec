@@ -3,10 +3,10 @@
 
 a = Analysis(
     ['agent.py'],
-    pathex=[],
+    pathex=['.'],
     binaries=[],
     datas=[('prod/amplify_outputs.json', '.')],
-    hiddenimports=[],
+    hiddenimports=['identity', 'security_guard'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

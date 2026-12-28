@@ -9,6 +9,7 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 import winreg
 import identity
+import security_guard
 
 DEBUG = "--debug" in sys.argv
 
@@ -378,6 +379,7 @@ start_with_windows()
 # ---------- Permissions ----------
 jobs = queue.Queue()    # network work, done in one background thread
 alerts = queue.Queue()  # popups waiting to be shown
+startup_alerts = queue.Queue()  # read-only alerts for newly added startup apps
 open_popups = set()
 rules = load_rules_cache(user.username)  # last known rules, encrypted per user
 handled = set()         # blocked process IDs already dealt with
@@ -387,8 +389,12 @@ def describe(pid):
     info = identity.identify(pid)
     for problem in info["errors"]:
         print("Identity of PID {}: {}".format(pid, problem))
+    try:
+        risks = security_guard.assess_process(pid, info["path"], verified=info["verified"])
+    except Exception:
+        risks = []
     return {"name": info["name"] or "PID {}".format(pid), "pid": pid, "path": info["path"],
-            "info": info, "basis": identity.trust_basis(info)}
+            "info": info, "basis": identity.trust_basis(info), "risks": risks}
 
 def clean(value):
     return (value or "").strip()
@@ -565,16 +571,31 @@ def enforce():
 
 def worker():
     next_check = 0
+    next_startup = 0
+    try:
+        startup_baseline = security_guard.snapshot_startup()
+    except Exception:
+        startup_baseline = {}
     while True:
         try:
             try:
                 jobs.get(timeout=1)()
             except queue.Empty:
                 pass
-            if time.time() >= next_check:
-                next_check = time.time() + 3
+            now = time.time()
+            if now >= next_check:
+                next_check = now + 3
                 enforce()
                 flush_queue(user.username)
+            if now >= next_startup:
+                next_startup = now + 30
+                try:
+                    current = security_guard.snapshot_startup()
+                    for entry in security_guard.detect_new_startup_entries(startup_baseline, current):
+                        startup_alerts.put(security_guard.inspect_startup_entry(entry))
+                    startup_baseline = current
+                except Exception as error:
+                    print("Startup monitor error:", error)
         except Exception as error:
             print("AWS error:", error)
 
@@ -650,6 +671,10 @@ def show_popup(app):
         tk.Label(card, text="Warning: Different identity from your trusted {}. This may be a fake or tampered app.".format(name),
                  bg="#3a1e1e", fg="#ffb4b4", font=("Segoe UI Semibold", 9),
                  wraplength=360, justify="left", padx=10, pady=8).pack(fill="x", pady=(0, 12))
+    if app.get("risks"):
+        tk.Label(card, text="Security notice: " + " \u00b7 ".join(app["risks"]),
+                 bg="#3a2f15", fg="#ffd166", font=("Segoe UI Semibold", 9),
+                 wraplength=360, justify="left", padx=10, pady=8).pack(fill="x", pady=(0, 12))
 
     buttons = tk.Frame(card, bg=CARD)
     buttons.pack(fill="x")
@@ -703,12 +728,61 @@ def show_popup(app):
     slide()
     pulse()
 
+def show_startup_popup(entry):
+    key = ("startup", entry.get("source"), entry.get("name"), entry.get("command"))
+    if key in open_popups:
+        return
+    open_popups.add(key)
+    win = tk.Toplevel(root)
+    win.overrideredirect(True)
+    win.attributes("-topmost", True)
+    win.configure(bg="#ffd166" if entry.get("verified") else RED)
+    card = tk.Frame(win, bg=CARD, padx=20, pady=16)
+    card.pack(fill="both", expand=True, padx=(5, 1), pady=1)
+
+    def done():
+        open_popups.discard(key)
+        win.destroy()
+
+    top = tk.Frame(card, bg=CARD)
+    top.pack(fill="x")
+    tk.Label(top, text="\u25cf  WEBCAM GUARD", bg=CARD, fg=LIME,
+             font=("Segoe UI Semibold", 9)).pack(side="left")
+    close_x = tk.Label(top, text="\u2715", bg=CARD, fg=MUTED, cursor="hand2",
+                       font=("Segoe UI", 11))
+    close_x.pack(side="right")
+    close_x.bind("<Button-1>", lambda e: done())
+
+    tk.Label(card, text="New startup app detected", bg=CARD, fg=TEXT,
+             font=("Segoe UI Semibold", 14)).pack(anchor="w", pady=(12, 2))
+    tk.Label(card, text="{} ({})".format(entry.get("name"), entry.get("source")),
+             bg=CARD, fg=MUTED, font=("Segoe UI", 10), wraplength=360, justify="left").pack(anchor="w")
+    status = "Verified: " + entry["publisher"] if entry.get("verified") and entry.get("publisher") else "Unverified"
+    tk.Label(card, text=status, bg=CARD, fg=LIME if entry.get("verified") else RED,
+             font=("Segoe UI Semibold", 9)).pack(anchor="w", pady=(2, 4))
+    if entry.get("path"):
+        tk.Label(card, text=entry["path"], bg=CARD, fg=MUTED,
+                 font=("Segoe UI", 8), wraplength=360, justify="left").pack(anchor="w", pady=(0, 8))
+    if entry.get("risks"):
+        tk.Label(card, text="Security notice: " + " \u00b7 ".join(entry["risks"]),
+                 bg="#3a2f15", fg="#ffd166", font=("Segoe UI Semibold", 9),
+                 wraplength=360, justify="left", padx=10, pady=8).pack(fill="x", pady=(0, 10))
+    pill(card, "Dismiss", done, PANEL, TEXT, "#2b382f").pack(fill="x")
+
+    win.update_idletasks()
+    width, height = max(420, win.winfo_reqwidth()), win.winfo_reqheight()
+    x = win.winfo_screenwidth() - width - 20
+    y = win.winfo_screenheight() - height - 60
+    win.geometry("{}x{}+{}+{}".format(width, height, x, y))
+
 def poll():
     while not started.empty():
         pid = started.get()
         jobs.put(lambda p=pid: new_use(p))
     while not alerts.empty():
         show_popup(alerts.get())
+    while not startup_alerts.empty():
+        show_startup_popup(startup_alerts.get())
     root.after(300, poll)
 
 def sign_out():
