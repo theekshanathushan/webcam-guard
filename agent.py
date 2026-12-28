@@ -1043,9 +1043,35 @@ root.configure(bg="#111713", padx=30, pady=22)
 tk.Label(root, text="\u25cf  Protection is on", bg="#111713", fg="#b5f36a",
          font=("Segoe UI Semibold", 14)).pack()
 tk.Label(root, text=user.username, bg="#111713", fg="#93a398",
-         font=("Segoe UI", 10)).pack(pady=(4, 14))
+         font=("Segoe UI", 10)).pack(pady=(4, 10))
+ad_status = tk.Label(root, text="", bg="#111713", fg="#93a398", font=("Segoe UI", 9))
+ad_status.pack(pady=(0, 8))
+ad_btn = tk.Button(root, text="Enable Ad Blocker", width=22)
+ad_btn.pack(pady=(0, 12))
+
+def refresh_ad_button():
+    try:
+        protected = alert_guard.check_dns_protection().get("protected", False)
+    except Exception:
+        protected = False
+    if protected:
+        ad_status.config(text="Ad & Malware DNS Blocker: ON", fg="#b5f36a")
+        ad_btn.config(text="Turn Off Ad Blocker", command=lambda: toggle_adblock(False))
+    else:
+        ad_status.config(text="Ad & Malware DNS Blocker: OFF", fg="#ffd166")
+        ad_btn.config(text="Turn On Ad Blocker", command=lambda: toggle_adblock(True))
+
+def toggle_adblock(enable):
+    ok = alert_guard.enable_adblock_dns() if enable else alert_guard.disable_adblock_dns()
+    if ok:
+        ad_status.config(text="Updating DNS...", fg="#93a398")
+        root.after(2500, refresh_ad_button)
+
+refresh_ad_button()
+controls = tk.Frame(root, bg="#111713")
+controls.pack()
 for text, command in (("Hide", root.iconify), ("Sign out", sign_out), ("Exit", root.quit)):
-    tk.Button(root, text=text, width=9, command=command).pack(side="left", padx=4)
+    tk.Button(controls, text=text, width=9, command=command).pack(side="left", padx=4)
 root.protocol("WM_DELETE_WINDOW", root.iconify)
 if remembered:
     root.iconify()

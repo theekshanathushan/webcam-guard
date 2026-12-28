@@ -65,6 +65,15 @@ class AlertGuardTests(unittest.TestCase):
         self.assertIsInstance(report["servers"], list)
         self.assertIsInstance(report["protected"], bool)
 
+    def test_elevated_adblock_dns_helpers(self):
+        with mock.patch.object(alert_guard.ctypes.windll.shell32, "ShellExecuteW", return_value=42) as mexec:
+            self.assertTrue(alert_guard.enable_adblock_dns())
+            self.assertTrue(alert_guard.disable_adblock_dns())
+            self.assertEqual(mexec.call_count, 2)
+            self.assertEqual(mexec.call_args_list[0].args[1], "runas")
+            self.assertIn("-EncodedCommand", mexec.call_args_list[0].args[3])
+            self.assertEqual(mexec.call_args_list[1].args[1], "runas")
+
 
 if __name__ == "__main__":
     unittest.main()

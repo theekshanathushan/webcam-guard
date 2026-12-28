@@ -15,6 +15,8 @@ Provides:
 Command line inspection (read-only):
     py alert_guard.py
 """
+import base64
+import ctypes
 import json
 import os
 import platform
@@ -168,6 +170,50 @@ def send_security_alert(title, details, severity="high", timeout=6):
         return 200 <= resp.status_code < 300
     except Exception:
         return False
+
+
+def _powershell():
+    root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    return os.path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+
+
+ENABLE_ADBLOCK_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+$adapters = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.HardwareInterface -eq $true }
+foreach ($a in $adapters) {
+  Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses @('94.140.14.14', '94.140.15.15')
+}
+Clear-DnsClientCache
+"""
+
+DISABLE_ADBLOCK_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+$adapters = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.HardwareInterface -eq $true }
+foreach ($a in $adapters) {
+  Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ResetServerAddresses
+}
+Clear-DnsClientCache
+"""
+
+ENCODED_ENABLE_ADBLOCK = base64.b64encode(ENABLE_ADBLOCK_SCRIPT.encode("utf-16-le")).decode("ascii")
+ENCODED_DISABLE_ADBLOCK = base64.b64encode(DISABLE_ADBLOCK_SCRIPT.encode("utf-16-le")).decode("ascii")
+
+
+def _run_elevated_script(encoded_script):
+    """Launch a fixed PowerShell script using the standard Windows UAC prompt (runas)."""
+    args = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded_script
+    ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", _powershell(), args, None, 0)
+    return int(ret) > 32
+
+
+def enable_adblock_dns():
+    """Enable AdGuard Ad & Malware Blocking DNS (94.140.14.14 / 94.140.15.15) via Windows UAC."""
+    return _run_elevated_script(ENCODED_ENABLE_ADBLOCK)
+
+
+def disable_adblock_dns():
+    """Reset Windows DNS back to automatic (DHCP) via Windows UAC."""
+    return _run_elevated_script(ENCODED_DISABLE_ADBLOCK)
 
 
 def main():
