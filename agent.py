@@ -11,6 +11,7 @@ import winreg
 import identity
 import security_guard
 import system_health
+import privacy_guard
 
 DEBUG = "--debug" in sys.argv
 
@@ -382,6 +383,7 @@ jobs = queue.Queue()    # network work, done in one background thread
 alerts = queue.Queue()  # popups waiting to be shown
 startup_alerts = queue.Queue()  # read-only alerts for newly added startup apps
 health_alerts = queue.Queue()   # read-only alerts for Defender/Firewall/proxy/hosts changes
+privacy_alerts = queue.Queue()  # read-only alerts for microphone and remote-access tools
 open_popups = set()
 rules = load_rules_cache(user.username)  # last known rules, encrypted per user
 handled = set()         # blocked process IDs already dealt with
@@ -400,6 +402,13 @@ def describe(pid):
             rep = system_health.check_hash_reputation(info["sha256"])
             if rep.get("status") == "malicious":
                 risks.insert(0, "Flagged by {}: {}".format(rep["source"], rep["detail"]))
+        except Exception:
+            pass
+    if not info["verified"] or risks:
+        try:
+            conns = privacy_guard.outbound_connections(pid, limit=3)
+            if conns:
+                risks.append("Connected to: " + ", ".join(conns))
         except Exception:
             pass
     return {"name": info["name"] or "PID {}".format(pid), "pid": pid, "path": info["path"],
@@ -580,8 +589,17 @@ def enforce():
 
 def worker():
     next_check = 0
+    next_privacy = 0
     next_startup = 0
     next_health = 0
+    try:
+        mic_baseline = privacy_guard.snapshot_microphone()
+    except Exception:
+        mic_baseline = {}
+    try:
+        remote_baseline = privacy_guard.snapshot_remote_tools()
+    except Exception:
+        remote_baseline = {}
     try:
         startup_baseline = security_guard.snapshot_startup()
     except Exception:
@@ -601,6 +619,22 @@ def worker():
                 next_check = now + 3
                 enforce()
                 flush_queue(user.username)
+            if now >= next_privacy:
+                next_privacy = now + 5
+                try:
+                    cur_mic = privacy_guard.snapshot_microphone()
+                    for entry in privacy_guard.detect_new_microphone_use(mic_baseline, cur_mic):
+                        privacy_alerts.put(("microphone", privacy_guard.inspect_microphone_entry(entry)))
+                    mic_baseline = cur_mic
+                except Exception as error:
+                    print("Microphone monitor error:", error)
+                try:
+                    cur_remote = privacy_guard.snapshot_remote_tools()
+                    for entry in privacy_guard.detect_new_remote_tools(remote_baseline, cur_remote):
+                        privacy_alerts.put(("remote", privacy_guard.inspect_remote_tool(entry)))
+                    remote_baseline = cur_remote
+                except Exception as error:
+                    print("Remote-access monitor error:", error)
             if now >= next_startup:
                 next_startup = now + 30
                 try:
@@ -839,6 +873,58 @@ def show_health_popup(warnings):
     y = win.winfo_screenheight() - height - 60
     win.geometry("{}x{}+{}+{}".format(width, height, x, y))
 
+def show_privacy_popup(kind, entry):
+    key = ("privacy", kind, entry.get("name"), entry.get("pid"), entry.get("started_at"))
+    if key in open_popups:
+        return
+    open_popups.add(key)
+    win = tk.Toplevel(root)
+    win.overrideredirect(True)
+    win.attributes("-topmost", True)
+    win.configure(bg="#ffd166" if entry.get("verified") else RED)
+    card = tk.Frame(win, bg=CARD, padx=20, pady=16)
+    card.pack(fill="both", expand=True, padx=(5, 1), pady=1)
+
+    def done():
+        open_popups.discard(key)
+        win.destroy()
+
+    top = tk.Frame(card, bg=CARD)
+    top.pack(fill="x")
+    tk.Label(top, text="\u25cf  WEBCAM GUARD", bg=CARD, fg=LIME,
+             font=("Segoe UI Semibold", 9)).pack(side="left")
+    close_x = tk.Label(top, text="\u2715", bg=CARD, fg=MUTED, cursor="hand2",
+                       font=("Segoe UI", 11))
+    close_x.pack(side="right")
+    close_x.bind("<Button-1>", lambda e: done())
+
+    heading = "Microphone is being used" if kind == "microphone" else "Remote-access tool started"
+    subtitle = entry.get("label") or entry.get("name") or "Unknown app"
+    tk.Label(card, text=heading, bg=CARD, fg=TEXT,
+             font=("Segoe UI Semibold", 14)).pack(anchor="w", pady=(12, 2))
+    tk.Label(card, text=subtitle, bg=CARD, fg=MUTED, font=("Segoe UI", 10),
+             wraplength=360, justify="left").pack(anchor="w")
+    status = "Verified: " + entry["publisher"] if entry.get("verified") and entry.get("publisher") else "Unverified"
+    tk.Label(card, text=status, bg=CARD, fg=LIME if entry.get("verified") else RED,
+             font=("Segoe UI Semibold", 9)).pack(anchor="w", pady=(2, 4))
+    if entry.get("path"):
+        tk.Label(card, text=entry["path"], bg=CARD, fg=MUTED,
+                 font=("Segoe UI", 8), wraplength=360, justify="left").pack(anchor="w", pady=(0, 6))
+    notes = list(entry.get("risks") or [])
+    if entry.get("connections"):
+        notes.append("Connected to: " + ", ".join(entry["connections"]))
+    if notes:
+        tk.Label(card, text="Security notice: " + " \u00b7 ".join(notes),
+                 bg="#3a2f15", fg="#ffd166", font=("Segoe UI Semibold", 9),
+                 wraplength=360, justify="left", padx=10, pady=8).pack(fill="x", pady=(0, 10))
+    pill(card, "Dismiss", done, PANEL, TEXT, "#2b382f").pack(fill="x")
+
+    win.update_idletasks()
+    width, height = max(420, win.winfo_reqwidth()), win.winfo_reqheight()
+    x = win.winfo_screenwidth() - width - 20
+    y = win.winfo_screenheight() - height - 60
+    win.geometry("{}x{}+{}+{}".format(width, height, x, y))
+
 def poll():
     while not started.empty():
         pid = started.get()
@@ -849,6 +935,8 @@ def poll():
         show_startup_popup(startup_alerts.get())
     while not health_alerts.empty():
         show_health_popup(health_alerts.get())
+    while not privacy_alerts.empty():
+        show_privacy_popup(*privacy_alerts.get())
     root.after(300, poll)
 
 def sign_out():
