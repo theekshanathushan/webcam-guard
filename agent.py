@@ -329,7 +329,7 @@ def remember(user):
 
 def ask_login():
     win = tk.Tk()
-    win.title("Webcam Guard - Sign in")
+    win.title("TrustGuard - Sign in")
     win.configure(bg="#111713", padx=28, pady=22)
     result = {}
 
@@ -338,7 +338,7 @@ def ask_login():
         widget.pack(anchor="w", pady=(6, 2))
         return widget
 
-    label("Webcam Guard", "#b5f36a", 16)
+    label("TrustGuard", "#b5f36a", 16)
     label("Email")
     email = tk.Entry(win, width=34, font=("Segoe UI", 11))
     email.pack(ipady=4)
@@ -794,7 +794,7 @@ def show_popup(app):
 
     top = tk.Frame(card, bg=CARD)
     top.pack(fill="x")
-    tk.Label(top, text="\u25cf  WEBCAM GUARD", bg=CARD, fg=LIME,
+    tk.Label(top, text="\u25cf  TRUSTGUARD", bg=CARD, fg=LIME,
              font=("Segoe UI Semibold", 9)).pack(side="left")
     close_x = tk.Label(top, text="\u2715", bg=CARD, fg=MUTED, cursor="hand2",
                        font=("Segoe UI", 11))
@@ -897,7 +897,7 @@ def show_startup_popup(entry):
 
     top = tk.Frame(card, bg=CARD)
     top.pack(fill="x")
-    tk.Label(top, text="\u25cf  WEBCAM GUARD", bg=CARD, fg=LIME,
+    tk.Label(top, text="\u25cf  TRUSTGUARD", bg=CARD, fg=LIME,
              font=("Segoe UI Semibold", 9)).pack(side="left")
     close_x = tk.Label(top, text="\u2715", bg=CARD, fg=MUTED, cursor="hand2",
                        font=("Segoe UI", 11))
@@ -944,7 +944,7 @@ def show_health_popup(warnings):
 
     top = tk.Frame(card, bg=CARD)
     top.pack(fill="x")
-    tk.Label(top, text="\u25cf  WEBCAM GUARD", bg=CARD, fg=LIME,
+    tk.Label(top, text="\u25cf  TRUSTGUARD", bg=CARD, fg=LIME,
              font=("Segoe UI Semibold", 9)).pack(side="left")
     close_x = tk.Label(top, text="\u2715", bg=CARD, fg=MUTED, cursor="hand2",
                        font=("Segoe UI", 11))
@@ -983,7 +983,7 @@ def show_privacy_popup(kind, entry):
 
     top = tk.Frame(card, bg=CARD)
     top.pack(fill="x")
-    tk.Label(top, text="\u25cf  WEBCAM GUARD", bg=CARD, fg=LIME,
+    tk.Label(top, text="\u25cf  TRUSTGUARD", bg=CARD, fg=LIME,
              font=("Segoe UI Semibold", 9)).pack(side="left")
     close_x = tk.Label(top, text="\u2715", bg=CARD, fg=MUTED, cursor="hand2",
                        font=("Segoe UI", 11))
@@ -1038,7 +1038,7 @@ def sign_out():
     root.quit()
 
 root = tk.Tk()
-root.title("Webcam Guard")
+root.title("TrustGuard")
 root.configure(bg="#111713", padx=30, pady=22)
 tk.Label(root, text="\u25cf  Protection is on", bg="#111713", fg="#b5f36a",
          font=("Segoe UI Semibold", 14)).pack()

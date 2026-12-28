@@ -1,6 +1,6 @@
-# Webcam Guard
+# TrustGuard
 
-Webcam Guard monitors webcam access on Windows, verifies the identity of each app using the camera, and displays events and permissions in an authenticated React + AWS Amplify Gen 2 dashboard.
+TrustGuard monitors webcam, microphone, app identity, startup persistence, Windows security health, and DNS ad/malware blocking on Windows, with an authenticated React + AWS Amplify Gen 2 dashboard.
 
 ## Architecture
 
@@ -91,6 +91,6 @@ py -m PyInstaller WebcamGuard.spec
 
 ## Privacy
 
-- Webcam Guard reads camera activity metadata and process identity only; it never captures, stores, or transmits video frames or audio.
+- TrustGuard reads camera/microphone activity metadata and process identity only; it never captures, stores, or transmits video frames or audio.
 - Camera events record the app name, device hostname, UTC timestamp, action, and optional identity fields (`packageFamily`, `signer`, `publisher`, `sha256`, `path`, `verification`) scoped to the signed-in Cognito user.
 - Credentials are never stored in source control; `agent.py` encrypts the remembered refresh token for the current Windows user with DPAPI.

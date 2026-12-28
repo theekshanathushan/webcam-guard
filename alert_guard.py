@@ -154,7 +154,7 @@ def send_security_alert(title, details, severity="high", timeout=6):
         _last_sent[key] = now
 
     device = platform.node()
-    message = "[Webcam Guard][{}] {} ({}): {}".format(severity.upper(), title, device, details)
+    message = "[TrustGuard][{}] {} ({}): {}".format(severity.upper(), title, device, details)
     payload = {
         "content": message,   # Discord compatible
         "text": message,      # Slack / generic webhook compatible

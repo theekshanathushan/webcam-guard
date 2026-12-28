@@ -258,7 +258,7 @@ export default function App() {
       <style>{CSS}</style>
       <main>
         <header>
-          <h1>🛡️ Webcam Guard</h1>
+          <h1>🛡️ TrustGuard</h1>
           <button type="button" onClick={signOut}>Sign out</button>
         </header>
 
@@ -331,7 +331,7 @@ export default function App() {
               <div className="card muted">No threats, adware hijacks, or suspicious programs found on your laptop.</div>
             )}
             {!latestReport && (
-              <div className="card muted">Click “Fast Security Scan” while Webcam Guard is running on your laptop.</div>
+              <div className="card muted">Click “Fast Security Scan” while TrustGuard is running on your laptop.</div>
             )}
             {findings.map((f, idx) => (
               <div className="card" key={`${f.category}-${f.title}-${idx}`}>
@@ -353,7 +353,7 @@ export default function App() {
             <div className="card">
               <p className="name">Block ads &amp; malicious domains across browsers, apps, and documents</p>
               <p className="muted" style={{ marginTop: 4 }}>
-                Uses AdGuard DNS (94.140.14.14 / 94.140.15.15) to block ad networks, trackers, and malware domains without breaking HTTPS certificates. Run in Administrator PowerShell from your Webcam Guard folder:
+                Uses AdGuard DNS (94.140.14.14 / 94.140.15.15) to block ad networks, trackers, and malware domains without breaking HTTPS certificates. Run in Administrator PowerShell from your TrustGuard folder:
               </p>
               <div className="code">.\enable_adblock_dns.ps1</div>
               <p className="muted" style={{ marginTop: 10 }}>To revert back to automatic DNS anytime:</p>
