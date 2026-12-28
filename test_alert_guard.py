@@ -66,7 +66,7 @@ class AlertGuardTests(unittest.TestCase):
         self.assertIsInstance(report["protected"], bool)
 
     def test_elevated_adblock_dns_helpers(self):
-        with mock.patch.object(alert_guard.ctypes.windll.shell32, "ShellExecuteW", return_value=42) as mexec:
+        with mock.patch.object(alert_guard._shell32, "ShellExecuteW", return_value=42) as mexec:
             self.assertTrue(alert_guard.enable_adblock_dns())
             self.assertTrue(alert_guard.disable_adblock_dns())
             self.assertEqual(mexec.call_count, 2)

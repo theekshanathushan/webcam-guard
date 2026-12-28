@@ -10,15 +10,19 @@ if (-not $isAdmin) {
     exit 0
 }
 
-$adapters = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.HardwareInterface -eq $true }
+$adapters = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' })
 if (-not $adapters) {
     Write-Host "No active network adapters found." -ForegroundColor Yellow
     exit 1
 }
 
 foreach ($adapter in $adapters) {
-    Set-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -ServerAddresses @('94.140.14.14', '94.140.15.15')
-    Write-Host "AdGuard Ad & Malware Blocking DNS enabled on: $($adapter.Name)" -ForegroundColor Green
+    try {
+        Set-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -ServerAddresses @('94.140.14.14', '94.140.15.15') -ErrorAction Stop
+        Write-Host "AdGuard Ad & Malware Blocking DNS enabled on: $($adapter.Name)" -ForegroundColor Green
+    } catch {
+        Write-Host "Skipped $($adapter.Name): $($_.Exception.Message)" -ForegroundColor DarkGray
+    }
 }
 
 Clear-DnsClientCache

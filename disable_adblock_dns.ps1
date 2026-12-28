@@ -10,10 +10,14 @@ if (-not $isAdmin) {
     exit 0
 }
 
-$adapters = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.HardwareInterface -eq $true }
+$adapters = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' })
 foreach ($adapter in $adapters) {
-    Set-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -ResetServerAddresses
-    Write-Host "Reset DNS to automatic on: $($adapter.Name)" -ForegroundColor Green
+    try {
+        Set-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -ResetServerAddresses -ErrorAction Stop
+        Write-Host "Reset DNS to automatic on: $($adapter.Name)" -ForegroundColor Green
+    } catch {
+        Write-Host "Skipped $($adapter.Name): $($_.Exception.Message)" -ForegroundColor DarkGray
+    }
 }
 
 Clear-DnsClientCache

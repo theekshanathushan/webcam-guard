@@ -1061,11 +1061,24 @@ def refresh_ad_button():
         ad_status.config(text="Ad & Malware DNS Blocker: OFF", fg="#ffd166")
         ad_btn.config(text="Turn On Ad Blocker", command=lambda: toggle_adblock(True))
 
+def poll_adblock(want_on, attempts=15):
+    try:
+        protected = alert_guard.check_dns_protection().get("protected", False)
+    except Exception:
+        protected = False
+    if protected == want_on or attempts <= 0:
+        refresh_ad_button()
+        return
+    root.after(1000, poll_adblock, want_on, attempts - 1)
+
 def toggle_adblock(enable):
     ok = alert_guard.enable_adblock_dns() if enable else alert_guard.disable_adblock_dns()
     if ok:
-        ad_status.config(text="Updating DNS...", fg="#93a398")
-        root.after(2500, refresh_ad_button)
+        ad_status.config(text="Waiting for Windows permission...", fg="#93a398")
+        root.after(1500, poll_adblock, enable, 15)
+    else:
+        ad_status.config(text="Permission cancelled", fg="#ff9a9a")
+        root.after(2000, refresh_ad_button)
 
 refresh_ad_button()
 controls = tk.Frame(root, bg="#111713")

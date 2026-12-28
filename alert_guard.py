@@ -178,32 +178,43 @@ def _powershell():
 
 
 ENABLE_ADBLOCK_SCRIPT = r"""
-$ErrorActionPreference = 'Stop'
-$adapters = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.HardwareInterface -eq $true }
+$ErrorActionPreference = 'Continue'
+$adapters = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' })
 foreach ($a in $adapters) {
-  Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses @('94.140.14.14', '94.140.15.15')
+  try {
+    Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses @('94.140.14.14', '94.140.15.15') -ErrorAction Stop
+  } catch {}
 }
-Clear-DnsClientCache
+try { Clear-DnsClientCache } catch {}
 """
 
 DISABLE_ADBLOCK_SCRIPT = r"""
-$ErrorActionPreference = 'Stop'
-$adapters = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.HardwareInterface -eq $true }
+$ErrorActionPreference = 'Continue'
+$adapters = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' })
 foreach ($a in $adapters) {
-  Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ResetServerAddresses
+  try {
+    Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ResetServerAddresses -ErrorAction Stop
+  } catch {}
 }
-Clear-DnsClientCache
+try { Clear-DnsClientCache } catch {}
 """
 
 ENCODED_ENABLE_ADBLOCK = base64.b64encode(ENABLE_ADBLOCK_SCRIPT.encode("utf-16-le")).decode("ascii")
 ENCODED_DISABLE_ADBLOCK = base64.b64encode(DISABLE_ADBLOCK_SCRIPT.encode("utf-16-le")).decode("ascii")
 
+_shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+_shell32.ShellExecuteW.argtypes = [
+    ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p,
+    ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_int,
+]
+_shell32.ShellExecuteW.restype = ctypes.c_void_p
+
 
 def _run_elevated_script(encoded_script):
     """Launch a fixed PowerShell script using the standard Windows UAC prompt (runas)."""
     args = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded_script
-    ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", _powershell(), args, None, 0)
-    return int(ret) > 32
+    ret = _shell32.ShellExecuteW(None, "runas", _powershell(), args, None, 0)
+    return bool(ret) and int(ret) > 32
 
 
 def enable_adblock_dns():
