@@ -1,4 +1,4 @@
-import ctypes, json, os, sys, time, getpass, platform, queue, signal, threading, uuid, requests
+import ctypes, hashlib, json, os, sys, time, getpass, platform, queue, signal, threading, uuid, requests
 import tkinter as tk
 from tkinter import messagebox
 from ctypes import wintypes, POINTER, WINFUNCTYPE, byref, c_void_p, c_long, c_ulong
@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pycognito import Cognito
 from botocore import UNSIGNED
 from botocore.config import Config
+from botocore.exceptions import ClientError
 import winreg
 import identity
 
@@ -150,7 +151,10 @@ with open(os.path.join(base, "amplify_outputs.json")) as f:
     cfg = json.load(f)
 
 def graphql(query, variables=None):
-    user.check_token()
+    if not getattr(user, "id_token", None):
+        user.renew_access_token()
+    else:
+        user.check_token()
     response = requests.post(cfg["data"]["url"], timeout=10,
                              headers={"Authorization": user.id_token},
                              json={"query": query, "variables": variables or {}})
@@ -169,7 +173,10 @@ CREATE = """mutation($input: CreateCameraEventInput!) {
 }""" % EVENT_FIELDS
 
 # ---------- Sign in (remembered, encrypted for this Windows user) ----------
-SESSION = os.path.join(os.environ["APPDATA"], "WebcamGuard", "session.bin")
+CACHE_DIR = os.path.join(os.environ["APPDATA"], "WebcamGuard")
+SESSION = os.path.join(CACHE_DIR, "session.bin")
+MAX_EVENT_QUEUE = 500
+cache_lock = threading.Lock()
 
 class Blob(ctypes.Structure):
     _fields_ = [("size", wintypes.DWORD), ("data", POINTER(ctypes.c_char))]
@@ -186,6 +193,102 @@ def dpapi(function, raw):
     ctypes.windll.kernel32.LocalFree(result.data)
     return value
 
+def user_key(username):
+    return hashlib.sha256(username.strip().lower().encode("utf-8")).hexdigest()[:24]
+
+def cache_path(kind, username):
+    return os.path.join(CACHE_DIR, "{}_{}.bin".format(kind, user_key(username)))
+
+def write_encrypted(path, payload):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    encrypted = dpapi("CryptProtectData", json.dumps(payload).encode("utf-8"))
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(encrypted)
+    os.replace(tmp, path)
+
+def read_encrypted(path):
+    with open(path, "rb") as f:
+        return json.loads(dpapi("CryptUnprotectData", f.read()).decode("utf-8"))
+
+def save_rules_cache(username, current_rules):
+    with cache_lock:
+        write_encrypted(cache_path("rules", username), {
+            "user": username.strip().lower(),
+            "Trusted": list(current_rules.get("Trusted", [])),
+            "Blocked": list(current_rules.get("Blocked", [])),
+        })
+
+def load_rules_cache(username):
+    """Load cached rules for this user. Missing or damaged cache always returns empty rules."""
+    empty = {"Trusted": [], "Blocked": []}
+    try:
+        with cache_lock:
+            data = read_encrypted(cache_path("rules", username))
+        if not isinstance(data, dict) or data.get("user") != username.strip().lower():
+            return empty
+        loaded = {}
+        for model in ("Trusted", "Blocked"):
+            items = data.get(model)
+            if not isinstance(items, list):
+                return empty
+            loaded[model] = [
+                r for r in items
+                if isinstance(r, dict) and isinstance(r.get("appName"), str) and r["appName"].strip()
+            ]
+        return loaded
+    except Exception:
+        return empty
+
+def load_event_queue(username):
+    try:
+        with cache_lock:
+            data = read_encrypted(cache_path("queue", username))
+        if not isinstance(data, dict) or data.get("user") != username.strip().lower():
+            return []
+        events = data.get("events")
+        if not isinstance(events, list):
+            return []
+        return [
+            e for e in events
+            if isinstance(e, dict) and isinstance(e.get("id"), str) and isinstance(e.get("usedAt"), str)
+        ][-MAX_EVENT_QUEUE:]
+    except Exception:
+        return []
+
+def save_event_queue(username, events):
+    trimmed = events[-MAX_EVENT_QUEUE:]
+    with cache_lock:
+        write_encrypted(cache_path("queue", username), {
+            "user": username.strip().lower(),
+            "events": trimmed,
+        })
+
+def enqueue_event(username, event):
+    queued = load_event_queue(username)
+    if any(e.get("id") == event.get("id") for e in queued):
+        return
+    queued.append(event)
+    save_event_queue(username, queued)
+
+def clear_user_cache(username):
+    with cache_lock:
+        for kind in ("rules", "queue"):
+            path = cache_path(kind, username)
+            for target in (path, path + ".tmp"):
+                try:
+                    if os.path.exists(target):
+                        os.remove(target)
+                except OSError:
+                    pass
+
+def is_auth_rejection(error):
+    if isinstance(error, ClientError):
+        code = error.response.get("Error", {}).get("Code", "")
+        return code in ("NotAuthorizedException", "UserNotFoundException",
+                        "UserNotConfirmedException", "PasswordResetRequiredException")
+    return False
+
 def new_user(**extra):
     return Cognito(cfg["auth"]["user_pool_id"], cfg["auth"]["user_pool_client_id"],
                    botocore_config=Config(signature_version=UNSIGNED), **extra)
@@ -194,11 +297,19 @@ def saved_user():
     try:
         with open(SESSION, "rb") as f:
             data = json.loads(dpapi("CryptUnprotectData", f.read()))
-        user = new_user(username=data["email"], refresh_token=data["token"])
-        user.renew_access_token()
-        return user
+        email, token = data["email"], data["token"]
+        if not email or not token:
+            return None
     except Exception:
         return None
+    account = new_user(username=email, refresh_token=token)
+    try:
+        account.renew_access_token()
+    except Exception as error:
+        if is_auth_rejection(error):
+            return None
+        print("Starting offline with saved session:", error)
+    return account
 
 def remember(user):
     os.makedirs(os.path.dirname(SESSION), exist_ok=True)
@@ -268,7 +379,7 @@ start_with_windows()
 jobs = queue.Queue()    # network work, done in one background thread
 alerts = queue.Queue()  # popups waiting to be shown
 open_popups = set()
-rules = {"Trusted": [], "Blocked": []}   # rule records from AWS
+rules = load_rules_cache(user.username)  # last known rules, encrypted per user
 handled = set()         # blocked process IDs already dealt with
 
 # An app here is: {"name", "pid", "path", "info": identity.identify(), "basis": identity.trust_basis()}
@@ -346,9 +457,16 @@ def rule_input(model, app):
     return {k: v for k, v in data.items() if v}
 
 def refresh_rules():
-    for model in rules:
+    fresh = {}
+    for model in ("Trusted", "Blocked"):
         data = graphql("query { list%sApps(limit: 1000) { items { %s } } }" % (model, RULE_FIELDS))
-        rules[model] = [i for i in data["list%sApps" % model]["items"] if i and i.get("appName")]
+        fresh[model] = [i for i in data["list%sApps" % model]["items"] if i and i.get("appName")]
+    rules["Trusted"] = fresh["Trusted"]
+    rules["Blocked"] = fresh["Blocked"]
+    try:
+        save_rules_cache(user.username, rules)
+    except Exception as error:
+        print("Could not save offline rules cache:", error)
 
 def delete_rule(model, rule):
     graphql("mutation($input: Delete%sAppInput!) { delete%sApp(input: $input) { %s } }"
@@ -371,16 +489,38 @@ def save_rule(model, app):
     refresh_rules()
     print(model + ":", app["name"], app["basis"] or "(name/file only)")
 
+def is_duplicate_error(error):
+    text = str(error).lower()
+    return "conditionalcheckfailed" in text or "conditional request failed" in text or "already exists" in text
+
+def flush_queue(username):
+    queued = load_event_queue(username)
+    while queued:
+        event = queued[0]
+        try:
+            graphql(CREATE, {"input": event})
+        except Exception as error:
+            if not is_duplicate_error(error):
+                break
+        queued.pop(0)
+        save_event_queue(username, queued)
+
 def record(app, action):
     info = app["info"]
     print(action + ":", app["name"], app["basis"] or "(not verified: %s)" % info["status"])
-    data = {"appName": app["name"], "device": platform.node(), "action": action,
-            "usedAt": datetime.now(timezone.utc).isoformat(),
+    data = {"id": str(uuid.uuid4()), "appName": app["name"], "device": platform.node(),
+            "action": action, "usedAt": datetime.now(timezone.utc).isoformat(),
             "packageFamily": info["package_family_name"],
             "signer": info["signer_subject"] if info["verified"] else None,
             "publisher": info["publisher"] if info["verified"] else None,
             "sha256": info["sha256"], "path": app["path"], "verification": info["status"]}
-    graphql(CREATE, {"input": {k: v for k, v in data.items() if v}})
+    event = {k: v for k, v in data.items() if v}
+    try:
+        graphql(CREATE, {"input": event})
+    except Exception as error:
+        if not is_duplicate_error(error):
+            enqueue_event(user.username, event)
+            print("Queued offline event:", app["name"], error)
 
 def block(app):
     handled.add(app["pid"])
@@ -411,7 +551,10 @@ def new_use(pid):
 
 def enforce():
     """Stop blocked apps that are using the camera right now."""
-    refresh_rules()
+    try:
+        refresh_rules()
+    except Exception as error:
+        print("Using cached permissions:", error)
     with lock:
         active = set().union(*streaming.values()) if streaming else set()
     handled.intersection_update(active)
@@ -431,6 +574,7 @@ def worker():
             if time.time() >= next_check:
                 next_check = time.time() + 3
                 enforce()
+                flush_queue(user.username)
         except Exception as error:
             print("AWS error:", error)
 
@@ -568,6 +712,7 @@ def poll():
     root.after(300, poll)
 
 def sign_out():
+    clear_user_cache(user.username)
     if os.path.exists(SESSION):
         os.remove(SESSION)
     root.quit()
