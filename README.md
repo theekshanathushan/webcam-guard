@@ -8,8 +8,12 @@ Webcam Guard monitors webcam access on Windows, verifies the identity of each ap
 - `amplify/` — Amplify Gen 2 backend (`auth` and `data`). All models use owner authorization so signed-in users access only their own records.
 - `agent.py` — Windows background detector using the Windows Media Foundation sensor activity monitor (`MFCreateSensorActivityMonitor`). It verifies each camera-using process, enforces Allow/Block rules, shows desktop popups, and logs events to Amplify.
 - `identity.py` — Process identity verifier used by `agent.py`. Uses `ctypes` for the full executable path and Store package family name, `hashlib` for SHA-256, and Windows PowerShell `Get-AuthenticodeSignature` (via a fixed `-EncodedCommand` script and an environment variable) for Authenticode and catalog signature verification.
-- `test_matching.py` — Unit tests for the identity and permission-matching rules.
-- `WebcamGuard.spec` — PyInstaller build specification bundling `agent.py`, `identity.py`, and `prod/amplify_outputs.json`.
+- `security_guard.py` — Read-only suspicious path/parent-process checks and Windows startup/persistence monitor.
+- `system_health.py` — Read-only Windows Defender, Firewall, system proxy, and `hosts` file health checks, plus optional hash-only VirusTotal/MalwareBazaar lookup (`WEBCAMGUARD_VT_API_KEY` / `WEBCAMGUARD_MB_API_KEY`).
+- `privacy_guard.py` — Read-only microphone activity monitor, remote-access tool detector, and outbound TCP endpoint viewer.
+- `alert_guard.py` — Read-only DNS security/hijack checker and optional rate-limited HTTPS webhook alerts (`WEBCAMGUARD_ALERT_WEBHOOK`).
+- `test_*.py` — Unit tests for identity matching, offline protection, and all four security guard modules.
+- `WebcamGuard.spec` — PyInstaller build specification bundling `agent.py`, all guard modules, and `prod/amplify_outputs.json`.
 
 ## App Identity Verification
 

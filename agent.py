@@ -12,6 +12,7 @@ import identity
 import security_guard
 import system_health
 import privacy_guard
+import alert_guard
 
 DEBUG = "--debug" in sys.argv
 
@@ -571,6 +572,13 @@ def new_use(pid):
     else:
         app["mismatch"] = has_identity_mismatch(app)
         alerts.put(app)
+        if app["mismatch"] or app.get("risks"):
+            detail = app["name"]
+            if app["mismatch"]:
+                detail += " (identity mismatch with trusted app)"
+            if app.get("risks"):
+                detail += " - " + "; ".join(app["risks"])
+            alert_guard.send_security_alert("Suspicious camera access", detail)
         record(app, "Asked")
 
 def enforce():
@@ -608,6 +616,10 @@ def worker():
         health_baseline = system_health.snapshot_health()
     except Exception:
         health_baseline = None
+    try:
+        dns_baseline = alert_guard.configured_dns_servers()
+    except Exception:
+        dns_baseline = None
     while True:
         try:
             try:
@@ -631,7 +643,14 @@ def worker():
                 try:
                     cur_remote = privacy_guard.snapshot_remote_tools()
                     for entry in privacy_guard.detect_new_remote_tools(remote_baseline, cur_remote):
-                        privacy_alerts.put(("remote", privacy_guard.inspect_remote_tool(entry)))
+                        inspected = privacy_guard.inspect_remote_tool(entry)
+                        privacy_alerts.put(("remote", inspected))
+                        if not inspected.get("verified"):
+                            alert_guard.send_security_alert(
+                                "Unverified remote-access tool",
+                                "{} ({})".format(inspected.get("label") or inspected.get("name"),
+                                                 inspected.get("path") or "unknown path"),
+                            )
                     remote_baseline = cur_remote
                 except Exception as error:
                     print("Remote-access monitor error:", error)
@@ -640,19 +659,32 @@ def worker():
                 try:
                     current = security_guard.snapshot_startup()
                     for entry in security_guard.detect_new_startup_entries(startup_baseline, current):
-                        startup_alerts.put(security_guard.inspect_startup_entry(entry))
+                        inspected = security_guard.inspect_startup_entry(entry)
+                        startup_alerts.put(inspected)
+                        if not inspected.get("verified"):
+                            alert_guard.send_security_alert(
+                                "Unverified startup app added",
+                                "{} ({}) -> {}".format(inspected.get("name"), inspected.get("source"),
+                                                       inspected.get("path") or inspected.get("command")),
+                            )
                     startup_baseline = current
                 except Exception as error:
                     print("Startup monitor error:", error)
             if now >= next_health:
                 next_health = now + 60
                 try:
+                    warnings = []
                     current_health = system_health.snapshot_health()
                     if health_baseline is not None:
-                        warnings = system_health.evaluate_health_warnings(current_health, baseline=health_baseline)
-                        if warnings:
-                            health_alerts.put(warnings)
+                        warnings.extend(system_health.evaluate_health_warnings(current_health, baseline=health_baseline))
                     health_baseline = current_health
+                    current_dns = alert_guard.configured_dns_servers()
+                    if dns_baseline is not None:
+                        warnings.extend(alert_guard.detect_dns_change(dns_baseline, current_dns))
+                    dns_baseline = current_dns
+                    if warnings:
+                        health_alerts.put(warnings)
+                        alert_guard.send_security_alert("Security health warning", "; ".join(warnings))
                 except Exception as error:
                     print("Health monitor error:", error)
         except Exception as error:

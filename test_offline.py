@@ -19,6 +19,7 @@ import uuid
 from botocore.exceptions import ClientError
 
 import identity
+import alert_guard
 
 AGENT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent.py")
 LOAD_DEFS = {
@@ -95,6 +96,7 @@ def load_agent_offline(cache_dir, max_queue=500):
         "rules": {"Trusted": [], "Blocked": []},
         "RULE_FIELDS": "id appName packageFamily signer publisher sha256 path",
         "CREATE": "mutation CreateCameraEvent",
+        "alert_guard": alert_guard,
     }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), AGENT_PATH, "exec"), ns)
     return ns
